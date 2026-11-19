@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(swift build:*)",
+      "Bash(swift run:*)",
+      "Bash(.build/debug/LeggaraEngine:*)",
+      "Bash(.build/release/LeggaraEngine:*)",
+      "Bash(pkill -x LeggaraEngine)",
+      "Bash(pgrep -x LeggaraEngine)",
+      "Bash(sips:*)"
+    ],
+    "deny": [
+      "Edit(.build/**)",
+      "Write(.build/**)"
+    ]
+  }
+}
