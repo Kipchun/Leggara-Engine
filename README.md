@@ -2,7 +2,7 @@
 
 A real-time landscape renderer for macOS, written in Swift and Metal.
 
-![A sunset over a lake in Leggara Engine](time-sunset-lake.png)
+![A sunset over a lake in Leggara Engine](images/time-sunset-lake.jpg)
 
 Leggara Engine renders a 1 km² procedural landscape with volumetric clouds, dynamic weather,
 volumetric water, grass and forests, and a full day–night cycle, all lit through a physically
@@ -23,7 +23,7 @@ See [PROGRESS.md](PROGRESS.md) for the full list, performance numbers, known lim
 
 | Morning | Storm | Moonlit night |
 |---|---|---|
-| ![Morning](time-6.png) | ![Storm](weather-storm.png) | ![Night](night-full-moon.png) |
+| ![Morning](images/time-6.jpg) | ![Storm](images/weather-storm.jpg) | ![Night](images/night-full-moon.jpg) |
 
 ## Requirements
 

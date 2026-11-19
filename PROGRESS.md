@@ -9,20 +9,20 @@ _Last updated: 19 November 2026_
 
 | Area | What's in | Preview |
 |---|---|---|
-| **Terrain** | 1024 × 1024 m heightmap on a 1 m grid (~2 M triangles), generated on the GPU from layered and ridged noise | [terrain-preview.png](terrain-preview.png) |
+| **Terrain** | 1024 × 1024 m heightmap on a 1 m grid (~2 M triangles), generated on the GPU from layered and ridged noise | [terrain-preview](images/terrain-preview.jpg) |
 | **Camera** | Orbit, pan and zoom (mouse, trackpad, pinch); double-click to reset | |
-| **Clouds** | Ray-marched volumetric clouds, wind drift, cloud shadows on the ground | [clouds-preview.png](clouds-preview.png) |
-| **Weather** | One slider from clear to thunderstorm: cloud cover, rain shafts, rain streaks, forked lightning, synthesized rain and thunder audio | [weather-storm.png](weather-storm.png), [weather-lightning-night.png](weather-lightning-night.png) |
-| **Water** | Volumetric lakes: absorption by depth, refraction, caustics, screen-space reflections, shore waves that break into foam, wind gusts, rain ripples, underwater view with Snell's window | [water-shore.png](water-shore.png), [water-underwater.png](water-underwater.png), [water-from-above.png](water-from-above.png) |
-| **Sky and HDR** | Physically based atmosphere (Rayleigh, Mie, ozone), linear HDR lighting, ACES tone mapping, auto-exposure | [sky-ground-level.png](sky-ground-level.png) |
-| **Terrain lighting** | Mountain shadows, ambient occlusion, light shafts through cloud gaps | [terrain-shadows.png](terrain-shadows.png), [light-shafts-low-sun.png](light-shafts-low-sun.png) |
+| **Clouds** | Ray-marched volumetric clouds, wind drift, cloud shadows on the ground | [clouds-preview](images/clouds-preview.jpg) |
+| **Weather** | One slider from clear to thunderstorm: cloud cover, rain shafts, rain streaks, forked lightning, synthesized rain and thunder audio | [weather-storm](images/weather-storm.jpg), [weather-lightning-night](images/weather-lightning-night.jpg) |
+| **Water** | Volumetric lakes: absorption by depth, refraction, caustics, screen-space reflections, shore waves that break into foam, wind gusts, rain ripples, underwater view with Snell's window | [water-shore](images/water-shore.jpg), [water-underwater](images/water-underwater.jpg), [water-from-above](images/water-from-above.jpg) |
+| **Sky and HDR** | Physically based atmosphere (Rayleigh, Mie, ozone), linear HDR lighting, ACES tone mapping, auto-exposure | [sky-ground-level](images/sky-ground-level.jpg) |
+| **Terrain lighting** | Mountain shadows, ambient occlusion, light shafts through cloud gaps | [terrain-shadows](images/terrain-shadows.jpg), [light-shafts-low-sun](images/light-shafts-low-sun.jpg) |
 | **Anti-aliasing** | TAA with history clipping, temporal upscaling from 75% resolution, dynamic resolution (60–85%) | |
-| **Materials** | Five procedural materials (grass, rock, sand, dirt, snow), height-blended, triplanar rock, no visible tiling, GGX specular, wet surfaces in rain | [terrain-materials-ground.png](terrain-materials-ground.png), [terrain-materials-sand-closeup.png](terrain-materials-sand-closeup.png) |
-| **Vegetation** | GPU-placed swaying grass near the camera, ~3,500 conifers in forest clusters, indirect drawing | [vegetation-meadow.png](vegetation-meadow.png), [vegetation-forests.png](vegetation-forests.png) |
-| **Object shadows** | Three-cascade shadow map: trees and grass cast onto terrain, vegetation and water | [vegetation-lake.png](vegetation-lake.png) |
-| **Time of day** | Real solar path, twilight, moonlight, stars; sliced re-bake of mountain shadows as the sun moves | [time-6.png](time-6.png), [time-sunset-lake.png](time-sunset-lake.png), [time-23.png](time-23.png) |
-| **Bloom and grading** | Physically based bloom, color grading that shifts with time of day and weather | [bloom-sun-on.png](bloom-sun-on.png) vs [bloom-sun-off.png](bloom-sun-off.png) |
-| **Night sky** | Moon phases (sphere-shaded, earthshine), Milky Way with dust lanes, washout by a bright moon | [sky-milky-way.png](sky-milky-way.png), [night-new-moon.png](night-new-moon.png), [night-full-moon.png](night-full-moon.png) |
+| **Materials** | Five procedural materials (grass, rock, sand, dirt, snow), height-blended, triplanar rock, no visible tiling, GGX specular, wet surfaces in rain | [terrain-materials-ground](images/terrain-materials-ground.jpg), [terrain-materials-sand-closeup](images/terrain-materials-sand-closeup.jpg) |
+| **Vegetation** | GPU-placed swaying grass near the camera, ~3,500 conifers in forest clusters, indirect drawing | [vegetation-meadow](images/vegetation-meadow.jpg), [vegetation-forests](images/vegetation-forests.jpg) |
+| **Object shadows** | Three-cascade shadow map: trees and grass cast onto terrain, vegetation and water | [vegetation-lake](images/vegetation-lake.jpg) |
+| **Time of day** | Real solar path, twilight, moonlight, stars; sliced re-bake of mountain shadows as the sun moves | [time-6](images/time-6.jpg), [time-sunset-lake](images/time-sunset-lake.jpg), [time-23](images/time-23.jpg) |
+| **Bloom and grading** | Physically based bloom, color grading that shifts with time of day and weather | [bloom-sun-on](images/bloom-sun-on.jpg) vs [bloom-sun-off](images/bloom-sun-off.jpg) |
+| **Night sky** | Moon phases (sphere-shaded, earthshine), Milky Way with dust lanes, washout by a bright moon | [sky-milky-way](images/sky-milky-way.jpg), [night-new-moon](images/night-new-moon.jpg), [night-full-moon](images/night-full-moon.jpg) |
 | **Tooling** | Offscreen snapshot mode with GPU timing, `CLAUDE.md`, `/snapshot` skill, `.gitignore` | |
 
 ## Performance
