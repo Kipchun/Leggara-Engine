@@ -12,10 +12,37 @@ swift run                        # opens the window
 swift build -c release && .build/release/LeggaraEngine   # faster CPU side
 ```
 
-The offline Metal compiler isn't installed on this machine: all `.metal` files are **compiled from
-source at runtime** (`Renderer.makeLibrary`). A shader error therefore shows up as
-`Pipeline creation failed: …` when the app starts, not at `swift build`. Every new `.metal` file must
-be added to `resources:` in `Package.swift`.
+## Shaders: Slang sources, generated Metal
+
+Shaders are written in **Slang** in `Shaders/*.slang` (so the same sources can later target Vulkan).
+`Sources/LeggaraEngine/*.metal` are **generated: don't edit them**. After changing a `.slang` file:
+
+```bash
+python3 Scripts/build_shaders.py [Name ...]   # then swift build
+```
+
+- The script compiles each entry point on its own and merges them into one `.metal` per file, each in
+  a namespace named after the entry point (`MTLLibrary.entryPoint(_:)` finds both forms). The
+  generated files are committed, so `swift build` works without Slang.
+- Slang lives in `.tools/slang-*/` (git-ignored; release from github.com/shader-slang/slang), or set
+  `SLANGC`.
+- **Registers are the Metal slots** the renderer binds: `b`/`t`/`u` buffers → `[[buffer(N)]]`,
+  `t` (read) and `u` (writable) textures → `[[texture(N)]]`. Resources are file-level declarations;
+  two entry points may share a slot under different names (Metal slots are per stage), but one name
+  must keep one slot. The script checks every slot against the declarations.
+- No `constexpr` samplers: every shader uses the shared **sampler table** declared in
+  `Shaders/_Common.slang` (s0–s5), which `SamplerTable` (`ShaderSupport.swift`) binds with every
+  encoder. Create encoders with `computeEncoder()` / `renderEncoder(descriptor:)` so it's bound.
+- Translation rules that matter: matrices multiply with `mul(M, v)` (Swift's column-major data works
+  as is); a matrix written column by column in MSL style is applied as `mul(v, M)`. Textures without
+  mipmaps are read with `SampleLevel(…, 0)`; only the mipmapped ones (terrain materials, tree and
+  grass textures) use `Sample`. Declare `SV_GroupThreadID` as `uint3` (with `uint2` Slang computes
+  `SV_GroupIndex` wrong).
+
+The offline Metal compiler isn't installed on this machine: the generated `.metal` files are
+**compiled from source at runtime** (`Renderer.makeLibrary`). A shader error that gets past Slang
+shows up as `Pipeline creation failed: …` when the app starts. Every new shader file must be added to
+`resources:` in `Package.swift`.
 
 ## Checking changes visually: snapshot mode
 
@@ -30,7 +57,10 @@ Screen capture isn't permitted here, so verify rendering with offscreen snapshot
 - Camera: yaw/pitch in radians (negative pitch looks up), distance and target in meters. With
   negative pitch the camera is *below* the target: keep targetY high enough or it ends up underground.
 - Env vars: `LEGGARA_SUN=x,y,z` pins the light, `LEGGARA_EXPOSURE=1` fixes exposure,
-  `LEGGARA_SNAPSHOT_SPIN=0.01` turns the camera between frames (TAA ghosting check).
+  `LEGGARA_SNAPSHOT_SPIN=0.01` turns the camera between frames (TAA ghosting check),
+  `LEGGARA_FIXED_CLOCK=1` runs the frames on a fixed clock, so identical runs give (nearly) identical
+  images: use it to compare before/after renders pixel by pixel. Lightning (storm) and the procedural
+  grass/tree fallback stay random.
 - Use the `/snapshot` skill for the standard views and the review routine.
 
 ## Performance budget
@@ -55,25 +85,26 @@ resolution (60–85%) absorbs overruns.
 
 | File | Contents |
 |---|---|
-| `Terrain.metal` | heightmap generation, terrain lighting bake (shadow height + AO), materials, shading |
-| `Materials.metal` | procedural material texture generation (grass, rock, sand, dirt, snow) |
-| `Water.metal` | shore distance field, waves, water shading, underwater |
-| `Clouds.metal` | cloud noise bake, ray marching, cloud shadow map, rain/light shafts |
-| `Sky.metal` | atmosphere LUTs, sun, moon phases, stars, Milky Way |
-| `Vegetation.metal` | grass and tree placement, geometry and shading |
-| `Weather.metal` | rain streaks, lightning bolts |
-| `Post.metal` | TAA, auto-exposure, bloom, color grading, tone mapping |
+| `Terrain.slang` | heightmap generation, terrain lighting bake (shadow height + AO), materials, shading |
+| `Materials.slang` | procedural material texture generation (grass, rock, sand, dirt, snow) |
+| `Water.slang` | shore distance field, waves, water shading, underwater |
+| `Clouds.slang` | cloud noise bake, ray marching, cloud shadow map, rain/light shafts |
+| `Sky.slang` | atmosphere LUTs, sun, moon phases, stars, Milky Way |
+| `Vegetation.slang` | grass and tree placement, geometry and shading |
+| `Weather.slang` | rain streaks, lightning bolts |
+| `Post.slang` | TAA, auto-exposure, bloom, color grading, tone mapping |
 | `Weather.swift` / `TimeOfDay.swift` | weather curves, lightning sim / sun, moon, clock |
 | `TerrainTextures.swift` | loads the photographed terrain textures from `resources/textures/landscape` (procedural fallback) |
 | `MeshAssets.swift` | loads the glTF tree models (`resources/mesh/trees/tree`) and grass clumps (`resources/mesh/grass`); procedural trees/blades are the fallback |
 
 ## Conventions
 
-- **Uniform structs exist twice** (Swift in `Renderer.swift`, MSL in the shader). Keep field order
+- **Uniform structs exist twice** (Swift in `Renderer.swift`, Slang in the shader). Keep field order
   and types identical; use `SIMD4<Float>`/`float4` packing to avoid alignment surprises.
-- Some helpers are deliberately duplicated across shader files (each is compiled as its own library):
+- Some helpers are deliberately duplicated across shader files (each was compiled as its own library;
+  with Slang they could move into a shared include, not done yet):
   `sampleSky`, `srgbToLinear`, `objectShadow`, `terrainSunVisibility`, and **`forestDensity`**
-  (Vegetation.metal places trees, Terrain.metal darkens the floor — keep them identical).
+  (Vegetation.slang places trees, Terrain.slang darkens the floor — keep them identical).
 - Lighting is linear HDR; artist colors are written in sRGB and converted with `srgbToLinear`.
 - Tunables live in `*Config` enums at the top of `Renderer.swift` and in `Weather.swift` curves.
 - Comments explain *why* in plain language; keep that style.

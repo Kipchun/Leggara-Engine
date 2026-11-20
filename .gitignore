@@ -12,3 +12,6 @@ DerivedData/
 
 # Claude Code: personal settings (shared settings in .claude/settings.json stay tracked)
 .claude/settings.local.json
+
+# Downloaded tools (Slang compiler)
+.tools/

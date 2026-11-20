@@ -1,153 +1,269 @@
+// Generated from Shaders/Materials.slang by Scripts/build_shaders.py. Do not edit:
+// change the .slang file and run the script again.
 #include <metal_stdlib>
+#include <metal_math>
+#include <metal_texture>
 using namespace metal;
 
-// ===========================================================================
-// Procedural terrain materials, generated once at startup into two texture arrays:
-//   albedo  (rgba8): surface color as it looks on screen (sRGB)
-//   surface (rgba8): xy = bump direction (the slope of the height, as a normal), z = roughness, w = height
-// Layers: 0 grass, 1 rock, 2 sand, 3 pebbly dirt, 4 snow, 5 wet sand.
-// These are the fallbacks: TerrainTextures.swift overwrites the layers it has photographed
-// texture sets for (all but dirt), with ambient occlusion in albedo.a.
-// Everything is built from noise that repeats exactly across the texture, so it tiles seamlessly.
-// ===========================================================================
-
-static float2 hash22(int2 c) {
-    uint2 v = as_type<uint2>(c) * uint2(1597334673u, 3812015801u);
-    uint n = (v.x ^ v.y) * 1597334673u;
-    uint m = (n ^ (n >> 15)) * 2654435761u;
-    return float2(float(n), float(m)) * (1.0f / 4294967295.0f);
+namespace generate_material {
+constant array<float, int(6)> bumpStrength_0 = { { 3.0f, 5.0f, 1.2000000476837158f, 3.0f, 1.5f, 0.80000001192092896f } };
+int2 wrap2_0(int2 c_0, int period_0)
+{
+    int2 _S1 = int2(period_0) ;
+    int2 _S2 = c_0 % _S1;
+    int2 _S3 = (_S2 + _S1) % _S1;
+    return _S3;
 }
 
-static int2 wrap2(int2 c, int period) { return ((c % period) + period) % period; }
-
-// Gradient noise that repeats every `period` cells across uv 0...1.
-static float pnoise(float2 uv, int period) {
-    float2 p = uv * float(period);
-    float2 i = floor(p), f = p - i;
-    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-    int2 c = int2(i);
-    float r[4];
-    for (int k = 0; k < 4; k++) {
-        int2 o = int2(k & 1, k >> 1);
-        float a = hash22(wrap2(c + o, period)).x * 2.0f * M_PI_F;
-        r[k] = dot(float2(cos(a), sin(a)), f - float2(o));
-    }
-    return mix(mix(r[0], r[1], u.x), mix(r[2], r[3], u.x), u.y);   // about -0.7...0.7
+float2 hash22_0(int2 c_1)
+{
+    uint2 v_0 = (as_type<uint2>((c_1))) * uint2(1597334673U, 3812015801U);
+    uint n_0 = ((v_0.x) ^ (v_0.y)) * 1597334673U;
+    return float2(float(n_0), float((n_0 ^ (n_0 >> 15U)) * 2654435761U)) * float2(2.32830643653869629e-10f) ;
 }
 
-// Layered noise, 0...1 (roughly), starting at `period` cells and doubling.
-static float pfbm(float2 uv, int period, int octaves) {
-    float sum = 0.0f, amp = 0.5f, norm = 0.0f;
-    for (int i = 0; i < octaves; i++) {
-        sum += amp * pnoise(uv, period);
-        norm += amp;
-        amp *= 0.5f;
-        period *= 2;
+float pnoise_0(float2 uv_0, int period_1)
+{
+    float2 p_0 = uv_0 * float2(float(period_1)) ;
+    float2 i_0 = floor(p_0);
+    float2 f_0 = p_0 - i_0;
+    float2 u_0 = f_0 * f_0 * f_0 * (f_0 * (f_0 * float2(6.0f)  - float2(15.0f) ) + float2(10.0f) );
+    int2 _S4 = int2(i_0);
+    thread array<float, int(4)> r_0;
+    int k_0 = int(0);
+    for(;;)
+    {
+        if(k_0 < int(4))
+        {
+        }
+        else
+        {
+            break;
+        }
+        int2 o_0 = int2(k_0 & int(1), k_0 >> 1U);
+        int2 _S5 = wrap2_0(_S4 + o_0, period_1);
+        float a_0 = hash22_0(_S5).x * 2.0f * 3.1415927410125732f;
+        r_0[k_0] = dot(float2(cos(a_0), sin(a_0)), f_0 - float2(o_0));
+        k_0 = k_0 + int(1);
     }
-    return saturate(sum / norm * 0.9f + 0.5f);
+    float _S6 = u_0.x;
+    return mix(mix(r_0[int(0)], r_0[int(1)], _S6), mix(r_0[int(2)], r_0[int(3)], _S6), u_0.y);
 }
 
-// Cellular noise: distance to the nearest (x) and second-nearest (y) feature point, in cells.
-static float2 pworley(float2 uv, int period) {
-    float2 p = uv * float(period);
-    float2 i = floor(p), f = p - i;
-    int2 c = int2(i);
-    float f1 = 8.0f, f2 = 8.0f;
-    for (int y = -1; y <= 1; y++)
-    for (int x = -1; x <= 1; x++) {
-        int2 o = int2(x, y);
-        float d = length(float2(o) + hash22(wrap2(c + o, period)) - f);
-        if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) { f2 = d; }
+float pfbm_0(float2 uv_1, int period_2, int octaves_0)
+{
+    int i_1 = int(0);
+    float amp_0 = 0.5f;
+    int _S7 = period_2;
+    float sum_0 = 0.0f;
+    float norm_0 = 0.0f;
+    for(;;)
+    {
+        if(i_1 < octaves_0)
+        {
+        }
+        else
+        {
+            break;
+        }
+        float _S8 = pnoise_0(uv_1, _S7);
+        float sum_1 = sum_0 + amp_0 * _S8;
+        float norm_1 = norm_0 + amp_0;
+        float amp_1 = amp_0 * 0.5f;
+        int _S9 = _S7 * int(2);
+        i_1 = i_1 + int(1);
+        amp_0 = amp_1;
+        _S7 = _S9;
+        sum_0 = sum_1;
+        norm_0 = norm_1;
     }
-    return float2(f1, f2);
+    return saturate(sum_0 / norm_0 * 0.89999997615814209f + 0.5f);
 }
 
-// Height (0...1) of each material, plus its color and roughness.
-static float materialAt(uint layer, float2 uv, thread float3 &albedo, thread float &roughness) {
-    const float tau = 2.0f * M_PI_F;
-    switch (layer) {
-    case 0: {   // Grass: clumps of blades. (Dry patches come from large-scale noise in the
-                //  terrain shader instead: patches baked in here would repeat with the texture.)
-        float clumps = pfbm(uv, 24, 4);
-        float blades = pfbm(uv, 160, 2);
-        float h = 0.55f * clumps + 0.45f * blades;
-        albedo = mix(float3(0.22f, 0.30f, 0.11f), float3(0.32f, 0.41f, 0.17f), h);
-        roughness = 0.85f;
-        return h;
+float2 pworley_0(float2 uv_2, int period_3)
+{
+    float2 p_1 = uv_2 * float2(float(period_3)) ;
+    float2 i_2 = floor(p_1);
+    float2 _S10 = p_1 - i_2;
+    int2 _S11 = int2(i_2);
+    float f1_0 = 8.0f;
+    float f2_0 = 8.0f;
+    int y_0 = int(-1);
+    for(;;)
+    {
+        if(y_0 <= int(1))
+        {
+        }
+        else
+        {
+            break;
+        }
+        float f1_1 = f1_0;
+        float f2_1 = f2_0;
+        int x_0 = int(-1);
+        for(;;)
+        {
+            if(x_0 <= int(1))
+            {
+            }
+            else
+            {
+                break;
+            }
+            int2 o_1 = int2(x_0, y_0);
+            float2 _S12 = float2(o_1);
+            int2 _S13 = wrap2_0(_S11 + o_1, period_3);
+            float d_0 = length(_S12 + hash22_0(_S13) - _S10);
+            if(d_0 < f1_1)
+            {
+                float _S14 = f1_1;
+                f1_1 = d_0;
+                f2_1 = _S14;
+            }
+            else
+            {
+                float f2_2;
+                if(d_0 < f2_1)
+                {
+                    f2_2 = d_0;
+                }
+                else
+                {
+                    f2_2 = f2_1;
+                }
+                f2_1 = f2_2;
+            }
+            x_0 = x_0 + int(1);
+        }
+        int _S15 = y_0 + int(1);
+        f1_0 = f1_1;
+        f2_0 = f2_1;
+        y_0 = _S15;
     }
-    case 1: {   // Rock: cracked blocks with sedimentary bands
-        float2 w = pworley(uv, 7);
-        float cracks = smoothstep(0.0f, 0.12f, w.y - w.x);   // 0 in a crack
-        float base = pfbm(uv, 6, 6);
-        float strata = 0.5f + 0.5f * sin((uv.y * 10.0f + base * 1.5f) * tau);
-        float h = base * 0.5f + cracks * 0.35f + strata * 0.15f;
-        albedo = mix(float3(0.33f, 0.31f, 0.29f), float3(0.55f, 0.52f, 0.48f), base);
-        albedo = mix(albedo, float3(0.52f, 0.45f, 0.38f), strata * 0.3f);
-        albedo *= mix(0.55f, 1.0f, cracks);
-        roughness = mix(0.92f, 0.7f, cracks);
-        return h;
-    }
-    case 2: {   // Sand: wind ripples and fine grain
-        // Ripples bend and fade in and out, rather than running in perfect parallel lines.
-        float warp = pfbm(uv, 4, 3) * 2.0f + pfbm(uv, 8, 2) * 0.6f;
-        float ripples = 0.5f + 0.5f * sin((uv.x * 14.0f + uv.y * 3.0f + warp) * tau);
-        ripples *= smoothstep(0.35f, 0.75f, pfbm(uv, 3, 3));
-        float grain = pfbm(uv, 256, 1);
-        float h = ripples * 0.35f + grain * 0.4f + pfbm(uv, 12, 3) * 0.25f;
-        albedo = float3(0.74f, 0.66f, 0.48f) * (0.9f + 0.2f * grain) * (0.97f + 0.04f * ripples);
-        roughness = 0.92f;
-        return h;
-    }
-    case 3: {   // Dirt: brown soil with grey pebbles
-        float2 w = pworley(uv, 20);
-        float pebble = 1.0f - smoothstep(0.15f, 0.45f, w.x);
-        float soil = pfbm(uv, 16, 4);
-        float h = pebble * 0.7f + soil * 0.3f;
-        albedo = mix(float3(0.33f, 0.27f, 0.19f) * (0.85f + 0.3f * soil), float3(0.44f, 0.41f, 0.36f), pebble * 0.7f);
-        roughness = mix(0.88f, 0.6f, pebble);
-        return h;
-    }
-    case 5: {   // Wet sand: darker, smoother sand
-        float grain = pfbm(uv, 256, 1);
-        float h = grain * 0.5f + pfbm(uv, 12, 3) * 0.5f;
-        albedo = float3(0.46f, 0.40f, 0.30f) * (0.9f + 0.2f * grain);
-        roughness = 0.5f;
-        return h;
-    }
-    default: {  // Snow: soft drifts with a little fine texture
-        float drifts = pfbm(uv, 4, 5);
-        float fine = pfbm(uv, 128, 2);
-        float h = drifts * 0.8f + fine * 0.2f;
-        albedo = float3(0.90f, 0.93f, 0.97f) * (0.94f + 0.06f * drifts);
-        roughness = 0.45f;
-        return h;
-    }
+    return float2(f1_0, f2_0);
+}
+
+float materialAt_0(uint layer_0, float2 uv_3, float3 thread* albedo_0, float thread* roughness_0)
+{
+    switch(layer_0)
+    {
+    case 0U:
+        {
+            float clumps_0 = pfbm_0(uv_3, int(24), int(4));
+            float blades_0 = pfbm_0(uv_3, int(160), int(2));
+            float h_0 = 0.55000001192092896f * clumps_0 + 0.44999998807907104f * blades_0;
+            *albedo_0 = mix(float3(0.2199999988079071f, 0.30000001192092896f, 0.10999999940395355f), float3(0.31999999284744263f, 0.40999999642372131f, 0.17000000178813934f), float3(h_0) );
+            *roughness_0 = 0.85000002384185791f;
+            return h_0;
+        }
+    case 1U:
+        {
+            float2 w_0 = pworley_0(uv_3, int(7));
+            float cracks_0 = smoothstep(0.0f, 0.11999999731779099f, w_0.y - w_0.x);
+            float base_0 = pfbm_0(uv_3, int(6), int(6));
+            float strata_0 = 0.5f + 0.5f * sin((uv_3.y * 10.0f + base_0 * 1.5f) * 6.2831854820251465f);
+            float h_1 = base_0 * 0.5f + cracks_0 * 0.34999999403953552f + strata_0 * 0.15000000596046448f;
+            *albedo_0 = mix(mix(float3(0.33000001311302185f, 0.31000000238418579f, 0.28999999165534973f), float3(0.55000001192092896f, 0.51999998092651367f, 0.47999998927116394f), float3(base_0) ), float3(0.51999998092651367f, 0.44999998807907104f, 0.37999999523162842f), float3((strata_0 * 0.30000001192092896f)) ) * float3(mix(0.55000001192092896f, 1.0f, cracks_0)) ;
+            *roughness_0 = mix(0.92000001668930054f, 0.69999998807907104f, cracks_0);
+            return h_1;
+        }
+    case 2U:
+        {
+            float _S16 = pfbm_0(uv_3, int(4), int(3));
+            float _S17 = _S16 * 2.0f;
+            float _S18 = pfbm_0(uv_3, int(8), int(2));
+            float ripples_0 = 0.5f + 0.5f * sin((uv_3.x * 14.0f + uv_3.y * 3.0f + (_S17 + _S18 * 0.60000002384185791f)) * 6.2831854820251465f);
+            float _S19 = pfbm_0(uv_3, int(3), int(3));
+            float ripples_1 = ripples_0 * smoothstep(0.34999999403953552f, 0.75f, _S19);
+            float grain_0 = pfbm_0(uv_3, int(256), int(1));
+            float _S20 = ripples_1 * 0.34999999403953552f + grain_0 * 0.40000000596046448f;
+            float _S21 = pfbm_0(uv_3, int(12), int(3));
+            float h_2 = _S20 + _S21 * 0.25f;
+            *albedo_0 = float3(0.74000000953674316f, 0.6600000262260437f, 0.47999998927116394f) * float3((0.89999997615814209f + 0.20000000298023224f * grain_0))  * float3((0.97000002861022949f + 0.039999999105930328f * ripples_1)) ;
+            *roughness_0 = 0.92000001668930054f;
+            return h_2;
+        }
+    case 3U:
+        {
+            float2 w_1 = pworley_0(uv_3, int(20));
+            float pebble_0 = 1.0f - smoothstep(0.15000000596046448f, 0.44999998807907104f, w_1.x);
+            float soil_0 = pfbm_0(uv_3, int(16), int(4));
+            float _S22 = pebble_0 * 0.69999998807907104f;
+            float h_3 = _S22 + soil_0 * 0.30000001192092896f;
+            *albedo_0 = mix(float3(0.33000001311302185f, 0.27000001072883606f, 0.18999999761581421f) * float3((0.85000002384185791f + 0.30000001192092896f * soil_0)) , float3(0.43999999761581421f, 0.40999999642372131f, 0.36000001430511475f), float3(_S22) );
+            *roughness_0 = mix(0.87999999523162842f, 0.60000002384185791f, pebble_0);
+            return h_3;
+        }
+    case 5U:
+        {
+            float grain_1 = pfbm_0(uv_3, int(256), int(1));
+            float _S23 = grain_1 * 0.5f;
+            float _S24 = pfbm_0(uv_3, int(12), int(3));
+            float h_4 = _S23 + _S24 * 0.5f;
+            *albedo_0 = float3(0.46000000834465027f, 0.40000000596046448f, 0.30000001192092896f) * float3((0.89999997615814209f + 0.20000000298023224f * grain_1)) ;
+            *roughness_0 = 0.5f;
+            return h_4;
+        }
+    default:
+        {
+            float drifts_0 = pfbm_0(uv_3, int(4), int(5));
+            float fine_0 = pfbm_0(uv_3, int(128), int(2));
+            float h_5 = drifts_0 * 0.80000001192092896f + fine_0 * 0.20000000298023224f;
+            *albedo_0 = float3(0.89999997615814209f, 0.93000000715255737f, 0.97000002861022949f) * float3((0.93999999761581421f + 0.059999998658895493f * drifts_0)) ;
+            *roughness_0 = 0.44999998807907104f;
+            return h_5;
+        }
     }
 }
 
-constant float bumpStrength[6] = { 3.0f, 5.0f, 1.2f, 3.0f, 1.5f, 0.8f };
+struct KernelContext_0
+{
+    texture2d_array<float, access::write> albedoOut_0;
+    texture2d_array<float, access::write> surfaceOut_0;
+};
 
-kernel void generate_material(texture2d_array<float, access::write> albedoOut [[texture(0)]],
-                              texture2d_array<float, access::write> surfaceOut [[texture(1)]],
-                              uint3 gid [[thread_position_in_grid]]) {
-    uint size = albedoOut.get_width();
-    if (gid.x >= size || gid.y >= size) return;
-    uint layer = gid.z;
-    float2 uv = (float2(gid.xy) + 0.5f) / float(size);
-    float e = 1.0f / float(size);
-
-    float3 albedo; float roughness;
-    float h = materialAt(layer, uv, albedo, roughness);
-
-    // Bump direction from the height's slope (one texel each way, wrapping around).
-    float3 tmpA; float tmpR;
-    float hx0 = materialAt(layer, fract(uv - float2(e, 0)), tmpA, tmpR);
-    float hx1 = materialAt(layer, fract(uv + float2(e, 0)), tmpA, tmpR);
-    float hy0 = materialAt(layer, fract(uv - float2(0, e)), tmpA, tmpR);
-    float hy1 = materialAt(layer, fract(uv + float2(0, e)), tmpA, tmpR);
-    float s = bumpStrength[layer];
-    float3 n = normalize(float3(-(hx1 - hx0) * 0.5f * s * 10.0f, -(hy1 - hy0) * 0.5f * s * 10.0f, 1.0f));
-
-    albedoOut.write(float4(albedo, 1.0f), gid.xy, layer);
-    surfaceOut.write(float4(n.xy * 0.5f + 0.5f, roughness, h), gid.xy, layer);
+[[kernel]] void generate_material(uint3 gid_0 [[thread_position_in_grid]], texture2d_array<float, access::write> albedoOut_1 [[texture(0)]], texture2d_array<float, access::write> surfaceOut_1 [[texture(1)]])
+{
+    thread KernelContext_0 kernelContext_0;
+    (&kernelContext_0)->albedoOut_0 = albedoOut_1;
+    (&kernelContext_0)->surfaceOut_0 = surfaceOut_1;
+    thread uint size_0;
+    thread uint height_0;
+    thread uint layers_0;
+    (*((&size_0)) = (albedoOut_1).get_width(0)),(*((&height_0)) = (albedoOut_1).get_height(0)),(*((&layers_0)) = (albedoOut_1).get_array_size());
+    bool _S25;
+    if((gid_0.x) >= size_0)
+    {
+        _S25 = true;
+    }
+    else
+    {
+        _S25 = (gid_0.y) >= size_0;
+    }
+    if(_S25)
+    {
+        return;
+    }
+    uint layer_1 = gid_0.z;
+    uint2 _S26 = gid_0.xy;
+    float2 _S27 = float2(0.5f) ;
+    float2 uv_4 = (float2(_S26) + _S27) / float2(float(size_0)) ;
+    float e_0 = 1.0f / float(size_0);
+    thread float3 albedo_1;
+    thread float roughness_1;
+    float h_6 = materialAt_0(layer_1, uv_4, &albedo_1, &roughness_1);
+    float2 _S28 = float2(e_0, 0.0f);
+    thread float3 tmpA_0;
+    thread float tmpR_0;
+    float hx0_0 = materialAt_0(layer_1, fract(uv_4 - _S28), &tmpA_0, &tmpR_0);
+    float hx1_0 = materialAt_0(layer_1, fract(uv_4 + _S28), &tmpA_0, &tmpR_0);
+    float2 _S29 = float2(0.0f, e_0);
+    float hy0_0 = materialAt_0(layer_1, fract(uv_4 - _S29), &tmpA_0, &tmpR_0);
+    float hy1_0 = materialAt_0(layer_1, fract(uv_4 + _S29), &tmpA_0, &tmpR_0);
+    float3 n_1 = normalize(float3(- (hx1_0 - hx0_0) * 0.5f * bumpStrength_0[layer_1] * 10.0f, - (hy1_0 - hy0_0) * 0.5f * bumpStrength_0[layer_1] * 10.0f, 1.0f));
+    uint2 _S30 = uint3(_S26, layer_1).xy;
+    (&kernelContext_0)->albedoOut_0.write(float4(albedo_1, 1.0f),_S30,layer_1);
+    (&kernelContext_0)->surfaceOut_0.write(float4(n_1.xy * _S27 + _S27, roughness_1, h_6),_S30,layer_1);
+    return;
 }
+} // namespace generate_material

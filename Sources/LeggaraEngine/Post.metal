@@ -1,302 +1,507 @@
+// Generated from Shaders/Post.slang by Scripts/build_shaders.py. Do not edit:
+// change the .slang file and run the script again.
 #include <metal_stdlib>
+#include <metal_math>
+#include <metal_texture>
 using namespace metal;
 
-// ===========================================================================
-// Auto-exposure: geometric mean luminance of the HDR image, from a 64×64 sample grid.
-// One threadgroup of 16×16 threads, each summing the log of 4×4 samples, then a tree reduction.
-// ===========================================================================
+namespace average_luminance {
+uint2 textureSize_0(texture2d<float, access::sample> t_0)
+{
+    thread uint w_0;
+    thread uint h_0;
+    (*((&w_0)) = (t_0).get_width(0)),(*((&h_0)) = (t_0).get_height(0));
+    return uint2(w_0, h_0);
+}
 
-kernel void average_luminance(texture2d<float, access::read> hdr [[texture(0)]],
-                              device float *result [[buffer(0)]],
-                              uint tid [[thread_index_in_threadgroup]],
-                              uint2 tpos [[thread_position_in_threadgroup]]) {
-    threadgroup float partial[256];
-    float2 size = float2(hdr.get_width(), hdr.get_height());
-    float sum = 0.0f;
-    for (int j = 0; j < 4; j++)
-    for (int i = 0; i < 4; i++) {
-        float2 g = (float2(tpos * 4u + uint2(i, j)) + 0.5f) / 64.0f;
-        float3 c = hdr.read(uint2(g * size)).rgb;
-        float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
-        sum += log(clamp(lum, 1e-4f, 1e4f));
+struct KernelContext_0
+{
+    texture2d<float, access::sample> hdr_0;
+    float device* result_0;
+    array<float, int(256)> threadgroup* partial_0;
+};
+
+[[kernel]] void average_luminance(uint3 tpos3_0 [[thread_position_in_threadgroup]], texture2d<float, access::sample> hdr_1 [[texture(0)]], float device* result_1 [[buffer(0)]])
+{
+    thread KernelContext_0 kernelContext_0;
+    (&kernelContext_0)->hdr_0 = hdr_1;
+    (&kernelContext_0)->result_0 = result_1;
+    threadgroup array<float, int(256)> partial_1;
+    (&kernelContext_0)->partial_0 = &partial_1;
+    uint sv_groupindex_0 = (tpos3_0[int(2)] * 16U + tpos3_0[int(1)]) * 16U + tpos3_0[int(0)];
+    uint2 _S1 = tpos3_0.xy;
+    float2 _S2 = float2(textureSize_0(hdr_1));
+    int j_0 = int(0);
+    float sum_0 = 0.0f;
+    for(;;)
+    {
+        if(j_0 < int(4))
+        {
+        }
+        else
+        {
+            break;
+        }
+        int i_0 = int(0);
+        for(;;)
+        {
+            if(i_0 < int(4))
+            {
+            }
+            else
+            {
+                break;
+            }
+            int3 _S3 = int3(uint3(uint2((float2(_S1 * uint2(4U)  + uint2(uint(i_0), uint(j_0))) + float2(0.5f) ) / float2(64.0f)  * _S2), 0U));
+            float sum_1 = sum_0 + log(clamp(dot((((&kernelContext_0)->hdr_0).read(vec<uint,2>(((_S3)).xy), uint(((_S3)).z))).xyz, float3(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f)), 9.9999997473787516e-05f, 10000.0f));
+            i_0 = i_0 + int(1);
+            sum_0 = sum_1;
+        }
+        j_0 = j_0 + int(1);
     }
-    partial[tid] = sum;
+    (*(&kernelContext_0)->partial_0)[sv_groupindex_0] = sum_0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) partial[tid] += partial[tid + stride];
+    uint stride_0 = 128U;
+    for(;;)
+    {
+        if(stride_0 > 0U)
+        {
+        }
+        else
+        {
+            break;
+        }
+        if(sv_groupindex_0 < stride_0)
+        {
+            (*(&kernelContext_0)->partial_0)[sv_groupindex_0] = (*(&kernelContext_0)->partial_0)[sv_groupindex_0] + (*(&kernelContext_0)->partial_0)[sv_groupindex_0 + stride_0];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        stride_0 = stride_0 >> 1U;
     }
-    if (tid == 0) result[0] = exp(partial[0] / 4096.0f);   // 64 × 64 samples
-}
-
-// ===========================================================================
-// Tone mapping: exposure, ACES filmic curve (Stephen Hill's fit), sRGB encoding, dither.
-// ===========================================================================
-
-struct FullscreenOut {
-    float4 position [[position]];
-};
-
-vertex FullscreenOut post_vertex(uint vid [[vertex_id]]) {
-    float2 p = float2((vid << 1) & 2, vid & 2);
-    FullscreenOut out;
-    out.position = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
-    return out;
-}
-
-// ===========================================================================
-// Temporal anti-aliasing. The camera is jittered by a different sub-pixel offset every
-// frame; this pass blends each new frame into an accumulated history, which averages away
-// jagged edges, shimmer and the sampling noise of the ray-marched effects.
-//  1. Reproject: find where this pixel was last frame (from its depth) and fetch the history there.
-//  2. Clip: limit the history to the range of colors around the pixel this frame, so things
-//     that moved or changed don't leave ghost trails.
-//  3. Blend: keep ~90% history, take ~10% of the new frame.
-// Blending happens on tone-mapped-like values (c / (1 + luma)) so one very bright pixel
-// (a sun glint) can't dominate its neighbors.
-// ===========================================================================
-
-struct TAAUniforms {
-    float4x4 invViewProjection;    // this frame (jittered)
-    float4x4 prevViewProjection;   // last frame (without jitter)
-    float4 params;                 // x: weight of the new frame, y: 1 if the history is usable,
-                                   // zw: this frame's sub-pixel jitter (in render pixels)
-};
-
-struct TAAOut {
-    float4 history [[color(0)]];   // kept for next frame
-    float4 display [[color(1)]];   // what gets tone mapped (rain is drawn on top of this)
-};
-
-static float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
-static float3 compress(float3 c) { return c / (1.0f + luma(c)); }
-static float3 uncompress(float3 c) { return c / max(1.0f - luma(c), 1e-4f); }
-
-static float3 toYCoCg(float3 c) {
-    return float3(0.25f * c.r + 0.5f * c.g + 0.25f * c.b,
-                  0.5f * c.r - 0.5f * c.b,
-                  -0.25f * c.r + 0.5f * c.g - 0.25f * c.b);
-}
-static float3 fromYCoCg(float3 c) {
-    return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
-}
-
-// Catmull-Rom history lookup from 5 bilinear taps (the corner taps are dropped): sharper than
-// plain bilinear, so the image doesn't soften a little more every frame.
-static float3 sampleCatmullRom(texture2d<float> tex, sampler s, float2 uv, float2 size) {
-    float2 pos = uv * size;
-    float2 t1 = floor(pos - 0.5f) + 0.5f;
-    float2 f = pos - t1;
-    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
-    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
-    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
-    float2 w3 = f * f * (-0.5f + 0.5f * f);
-    float2 w12 = w1 + w2;
-    float2 t12 = (t1 + w2 / w12) / size;
-    float2 t0 = (t1 - 1.0f) / size;
-    float2 t3 = (t1 + 2.0f) / size;
-    float3 c = tex.sample(s, float2(t12.x, t0.y)).rgb * (w12.x * w0.y)
-             + tex.sample(s, float2(t0.x, t12.y)).rgb * (w0.x * w12.y)
-             + tex.sample(s, t12).rgb * (w12.x * w12.y)
-             + tex.sample(s, float2(t3.x, t12.y)).rgb * (w3.x * w12.y)
-             + tex.sample(s, float2(t12.x, t3.y)).rgb * (w12.x * w3.y);
-    float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return max(c / w, 0.0f);
-}
-
-// Pull a color towards the box center until it's inside the box (better than a plain clamp:
-// keeps the hue instead of snapping each channel separately).
-static float3 clipToBox(float3 c, float3 boxMin, float3 boxMax) {
-    float3 center = 0.5f * (boxMax + boxMin);
-    float3 extent = 0.5f * (boxMax - boxMin) + 1e-5f;
-    float3 offset = c - center;
-    float3 ratio = abs(offset / extent);
-    float m = max(ratio.x, max(ratio.y, ratio.z));
-    return m > 1.0f ? center + offset / m : c;
-}
-
-fragment TAAOut taa_fragment(FullscreenOut in [[stage_in]],
-                             texture2d<float> current [[texture(0)]],
-                             texture2d<float> history [[texture(1)]],
-                             depth2d<float, access::read> depth [[texture(2)]],
-                             constant TAAUniforms &u [[buffer(0)]]) {
-    // This pass runs at screen resolution; the new frame was rendered smaller (temporal upscaling).
-    constexpr sampler linear(filter::linear, address::clamp_to_edge);
-    float2 outSize = float2(history.get_width(), history.get_height());
-    float2 renderSize = float2(current.get_width(), current.get_height());
-    float2 uv = in.position.xy / outSize;
-    int2 pix = int2(uv * renderSize);   // the render pixel this screen pixel falls in
-    int2 last = int2(renderSize) - 1;
-
-    // Neighborhood statistics of this frame (3×3 render pixels), in YCoCg.
-    float3 m1 = float3(0.0f), m2 = float3(0.0f);
-    for (int y = -1; y <= 1; y++)
-    for (int x = -1; x <= 1; x++) {
-        float3 c = toYCoCg(compress(current.read(uint2(clamp(pix + int2(x, y), int2(0), last))).rgb));
-        m1 += c;
-        m2 += c * c;
+    if(sv_groupindex_0 == 0U)
+    {
+        *((&kernelContext_0)->result_0+int(0)) = exp((*(&kernelContext_0)->partial_0)[int(0)] / 4096.0f);
     }
-    float3 mean = m1 / 9.0f;
-    float3 sigma = sqrt(max(m2 / 9.0f - mean * mean, 0.0f));
-    // This frame's color at this exact screen position, undoing the jitter (the image was shifted
-    // left/down by the jitter, so look that far back).
-    float2 unjittered = uv + float2(-u.params.z, u.params.w) / renderSize;
-    float3 center = toYCoCg(compress(current.sample(linear, unjittered).rgb));
-
-    // Where was this point last frame? (Sky pixels reproject as points on the far plane.)
-    float d = depth.read(uint2(clamp(pix, int2(0), last)));
-    float4 world = u.invViewProjection * float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, d, 1.0f);
-    float4 prev = u.prevViewProjection * float4(world.xyz / world.w, 1.0f);
-    float2 prevUV = float2(prev.x / prev.w * 0.5f + 0.5f, 0.5f - prev.y / prev.w * 0.5f);
-    bool valid = u.params.y > 0.5f && prev.w > 0.0f && all(prevUV >= 0.0f) && all(prevUV <= 1.0f);
-
-    float3 result = center;
-    if (valid) {
-        float3 h = toYCoCg(compress(sampleCatmullRom(history, linear, prevUV, outSize)));
-        h = clipToBox(h, mean - 1.25f * sigma, mean + 1.25f * sigma);
-        result = mix(h, center, u.params.x);
-    }
-    float3 color = uncompress(max(fromYCoCg(result), 0.0f));
-    TAAOut out;
-    out.history = float4(color, 1.0f);
-    out.display = float4(color, 1.0f);
-    return out;
+    return;
 }
+} // namespace average_luminance
 
-constant float3x3 acesInput = float3x3(float3(0.59719f, 0.07600f, 0.02840f),
-                                       float3(0.35458f, 0.90834f, 0.13383f),
-                                       float3(0.04823f, 0.01566f, 0.83777f));
-constant float3x3 acesOutput = float3x3(float3( 1.60475f, -0.10208f, -0.00327f),
-                                        float3(-0.53108f,  1.10813f, -0.07276f),
-                                        float3(-0.07367f, -0.00605f,  1.07602f));
-
-static float3 acesFitted(float3 c) {
-    c = acesInput * c;
-    float3 a = c * (c + 0.0245786f) - 0.000090537f;
-    float3 b = c * (0.983729f * c + 0.4329510f) + 0.238081f;
-    return saturate(acesOutput * (a / b));
-}
-
-static float3 linearToSRGB(float3 c) {
-    return select(1.055f * pow(c, 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);
-}
-
-// ===========================================================================
-// Bloom (the "physically based" kind used in current engines): no brightness threshold.
-// The HDR image is shrunk in steps (13-tap filter), then rebuilt upwards with a tent filter,
-// adding each level back in. Mixed in at a few percent, only things much brighter than their
-// surroundings visibly glow.
-// ===========================================================================
-
-struct BloomParams {
-    float4 source;   // x: 1 on the first downsample (tames single bright pixels), y: upsample radius, zw: 1 / source size
-    float4 target;   // xy: 1 / target size
+namespace post_vertex {
+struct post_vertex_Result_0
+{
+    float4 position_0 [[position]];
 };
 
-static float3 bloomTap(texture2d<float> t, sampler s, float2 uv) {
-    return min(t.sample(s, uv).rgb, float3(256.0f));   // cap extreme values before blurring
-}
-
-fragment float4 bloom_downsample(FullscreenOut in [[stage_in]],
-                                 texture2d<float> src [[texture(0)]],
-                                 constant BloomParams &p [[buffer(0)]]) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float2 uv = in.position.xy * p.target.xy;
-    float2 t = p.source.zw;
-    float3 a = bloomTap(src, s, uv + t * float2(-2,  2)), b = bloomTap(src, s, uv + t * float2(0,  2)), c = bloomTap(src, s, uv + t * float2(2,  2));
-    float3 d = bloomTap(src, s, uv + t * float2(-2,  0)), e = bloomTap(src, s, uv),                     f = bloomTap(src, s, uv + t * float2(2,  0));
-    float3 g = bloomTap(src, s, uv + t * float2(-2, -2)), h = bloomTap(src, s, uv + t * float2(0, -2)), i = bloomTap(src, s, uv + t * float2(2, -2));
-    float3 j = bloomTap(src, s, uv + t * float2(-1,  1)), k = bloomTap(src, s, uv + t * float2(1,  1));
-    float3 l = bloomTap(src, s, uv + t * float2(-1, -1)), m = bloomTap(src, s, uv + t * float2(1, -1));
-    // Five overlapping 2×2 boxes: the center one counts half, the four corner ones an eighth each.
-    float3 g0 = (j + k + l + m) * 0.25f;
-    float3 g1 = (a + b + d + e) * 0.25f, g2 = (b + c + e + f) * 0.25f;
-    float3 g3 = (d + e + g + h) * 0.25f, g4 = (e + f + h + i) * 0.25f;
-    float3 result;
-    if (p.source.x > 0.5f) {
-        // First step: weight each box down by its brightness (a softened "Karis average"), so one
-        // tiny very bright pixel (a glint) doesn't turn into a flickering blob, while big bright
-        // areas like the sun still glow.
-        float w0 = 0.5f / (1.0f + luma(g0) / 16.0f), w1 = 0.125f / (1.0f + luma(g1) / 16.0f);
-        float w2 = 0.125f / (1.0f + luma(g2) / 16.0f), w3 = 0.125f / (1.0f + luma(g3) / 16.0f);
-        float w4 = 0.125f / (1.0f + luma(g4) / 16.0f);
-        result = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
-    } else {
-        result = g0 * 0.5f + (g1 + g2 + g3 + g4) * 0.125f;
-    }
-    return float4(result, 1.0f);
-}
-
-// Added onto the next larger level (additive blending).
-fragment float4 bloom_upsample(FullscreenOut in [[stage_in]],
-                               texture2d<float> src [[texture(0)]],
-                               constant BloomParams &p [[buffer(0)]]) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float2 uv = in.position.xy * p.target.xy;
-    float2 t = p.source.zw * p.source.y;
-    float3 sum = src.sample(s, uv).rgb * 4.0f;
-    sum += (src.sample(s, uv + float2(-t.x, 0)).rgb + src.sample(s, uv + float2(t.x, 0)).rgb
-          + src.sample(s, uv + float2(0, -t.y)).rgb + src.sample(s, uv + float2(0, t.y)).rgb) * 2.0f;
-    sum += src.sample(s, uv + float2(-t.x, -t.y)).rgb + src.sample(s, uv + float2(t.x, -t.y)).rgb
-         + src.sample(s, uv + float2(-t.x, t.y)).rgb + src.sample(s, uv + float2(t.x, t.y)).rgb;
-    return float4(sum / 16.0f, 1.0f);
-}
-
-// ===========================================================================
-// Final image: exposure, bloom, color grading, ACES filmic curve, vignette, sRGB, dither.
-// ===========================================================================
-
-struct Grading {
-    float4 whiteBalance;   // rgb: per-channel gain (warmer / cooler)
-    float4 tone;           // x: contrast, y: saturation, z: vignette strength, w: bloom strength
-    float4 shadowTint;     // rgb: color multiplied into the shadows
-    float4 highlightTint;  // rgb: color multiplied into the highlights; w: number of bloom levels
+struct FullscreenOut_0
+{
+    float4 position_1;
 };
 
-fragment float4 tonemap_fragment(FullscreenOut in [[stage_in]],
-                                 texture2d<float, access::read> hdr [[texture(0)]],
-                                 texture2d<float> bloom [[texture(1)]],
-                                 constant float4 &params [[buffer(0)]],   // x: exposure, y: sharpening, z: night amount
-                                 constant Grading &g [[buffer(1)]]) {
-    // Light sharpening (unsharp mask on the 4 neighbors) to offset the softness TAA adds.
-    int2 p = int2(in.position.xy);
-    int2 last = int2(hdr.get_width() - 1, hdr.get_height() - 1);
-    float3 center = hdr.read(uint2(p)).rgb;
-    float3 around = hdr.read(uint2(clamp(p + int2(1, 0), int2(0), last))).rgb
-                  + hdr.read(uint2(clamp(p - int2(1, 0), int2(0), last))).rgb
-                  + hdr.read(uint2(clamp(p + int2(0, 1), int2(0), last))).rgb
-                  + hdr.read(uint2(clamp(p - int2(0, 1), int2(0), last))).rgb;
-    float3 sharpened = center + (center - around * 0.25f) * params.y;
-    float3 c = max(sharpened, center * 0.5f);   // never darken a pixel by more than half (halo control)
-
-    // Bloom: each level holds the whole image's light, so average them, then blend in a little.
-    float2 uv = in.position.xy / float2(hdr.get_width(), hdr.get_height());
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float3 glow = bloom.sample(s, uv).rgb / max(g.highlightTint.w, 1.0f);
-    c = mix(c, glow, g.tone.w);
-    c *= params.x;
-
-    // Night vision: in the dark the eye loses color and shifts towards blue (the Purkinje effect).
-    float night = params.z * (1.0f - smoothstep(0.05f, 0.5f, luma(c)));
-    c = mix(c, luma(c) * float3(0.62f, 0.78f, 1.08f), night * 0.75f);
-
-    // --- Color grading (on scene light, before the filmic curve) ---
-    c *= g.whiteBalance.rgb;
-    c = 0.18f * pow(max(c, 1e-6f) / 0.18f, g.tone.x);                    // contrast around mid-grey
-    float y = luma(c);
-    c = max(mix(float3(y), c, g.tone.y), 0.0f);                          // saturation
-    float highlights = smoothstep(0.05f, 1.0f, y);                       // split toning
-    c *= mix(g.shadowTint.rgb, g.highlightTint.rgb, highlights);
-
-    c = acesFitted(c);
-
-    // Vignette: corners a little darker, like a real lens.
-    float2 d = uv - 0.5f;
-    c *= 1.0f - g.tone.z * smoothstep(0.15f, 0.75f, dot(d, d) * 2.0f);
-
-    c = linearToSRGB(c);
-    // Half-step dither so smooth sky gradients don't band in 8 bits.
-    float n = fract(52.9829189f * fract(dot(in.position.xy, float2(0.06711056f, 0.00583715f))));
-    c += (n - 0.5f) / 255.0f;
-    return float4(c, 1.0f);
+[[vertex]] post_vertex_Result_0 post_vertex(uint vid_0 [[vertex_id]])
+{
+    thread FullscreenOut_0 o_0;
+    (&o_0)->position_1 = float4(float2(float((vid_0 << 1U) & 2U), float(vid_0 & 2U)) * float2(2.0f)  - float2(1.0f) , 0.0f, 1.0f);
+    thread post_vertex_Result_0 _S1;
+    (&_S1)->position_0 = o_0.position_1;
+    return _S1;
 }
+} // namespace post_vertex
+
+namespace taa_fragment {
+uint2 textureSize_0(texture2d<float, access::sample> t_0)
+{
+    thread uint w_0;
+    thread uint h_0;
+    (*((&w_0)) = (t_0).get_width(0)),(*((&h_0)) = (t_0).get_height(0));
+    return uint2(w_0, h_0);
+}
+
+float luma_0(float3 c_0)
+{
+    return dot(c_0, float3(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f));
+}
+
+float3 compress_0(float3 c_1)
+{
+    return c_1 / float3((1.0f + luma_0(c_1))) ;
+}
+
+float3 toYCoCg_0(float3 c_2)
+{
+    float _S1 = c_2.x;
+    float _S2 = 0.5f * c_2.y;
+    float _S3 = c_2.z;
+    float _S4 = 0.25f * _S3;
+    return float3(0.25f * _S1 + _S2 + _S4, 0.5f * _S1 - 0.5f * _S3, -0.25f * _S1 + _S2 - _S4);
+}
+
+float3 sampleCatmullRom_0(texture2d<float, access::sample> tex_0, sampler s_0, float2 uv_0, float2 size_0)
+{
+    float2 pos_0 = uv_0 * size_0;
+    float2 _S5 = float2(0.5f) ;
+    float2 t1_0 = floor(pos_0 - _S5) + _S5;
+    float2 f_0 = pos_0 - t1_0;
+    float2 _S6 = _S5 * f_0;
+    float2 _S7 = float2(1.0f) ;
+    float2 _S8 = float2(-0.5f) ;
+    float2 w0_0 = f_0 * (_S8 + f_0 * (_S7 - _S6));
+    float2 _S9 = f_0 * f_0;
+    float2 _S10 = float2(1.5f)  * f_0;
+    float2 _S11 = float2(2.0f) ;
+    float2 w2_0 = f_0 * (_S5 + f_0 * (_S11 - _S10));
+    float2 w3_0 = _S9 * (_S8 + _S6);
+    float2 w12_0 = _S7 + _S9 * (float2(-2.5f)  + _S10) + w2_0;
+    float2 t12_0 = (t1_0 + w2_0 / w12_0) / size_0;
+    float2 t0_0 = (t1_0 - _S7) / size_0;
+    float2 t3_0 = (t1_0 + _S11) / size_0;
+    float _S12 = t12_0.x;
+    float _S13 = w12_0.x;
+    float _S14 = _S13 * w0_0.y;
+    float _S15 = t12_0.y;
+    float _S16 = w12_0.y;
+    float _S17 = w0_0.x * _S16;
+    float _S18 = _S13 * _S16;
+    float _S19 = w3_0.x * _S16;
+    float _S20 = _S13 * w3_0.y;
+    return max((((tex_0).sample((s_0), (float2(_S12, t0_0.y)))).xyz * float3(_S14)  + ((tex_0).sample((s_0), (float2(t0_0.x, _S15)))).xyz * float3(_S17)  + ((tex_0).sample((s_0), (t12_0))).xyz * float3(_S18)  + ((tex_0).sample((s_0), (float2(t3_0.x, _S15)))).xyz * float3(_S19)  + ((tex_0).sample((s_0), (float2(_S12, t3_0.y)))).xyz * float3(_S20) ) / float3((_S14 + _S17 + _S18 + _S19 + _S20)) , float3(0.0f) );
+}
+
+float3 clipToBox_0(float3 c_3, float3 boxMin_0, float3 boxMax_0)
+{
+    float3 _S21 = float3(0.5f) ;
+    float3 center_0 = _S21 * (boxMax_0 + boxMin_0);
+    float3 offset_0 = c_3 - center_0;
+    float3 ratio_0 = abs(offset_0 / (_S21 * (boxMax_0 - boxMin_0) + float3(9.9999997473787516e-06f) ));
+    float _S22 = max(ratio_0.x, max(ratio_0.y, ratio_0.z));
+    float3 _S23;
+    if(_S22 > 1.0f)
+    {
+        _S23 = center_0 + offset_0 / float3(_S22) ;
+    }
+    else
+    {
+        _S23 = c_3;
+    }
+    return _S23;
+}
+
+float3 fromYCoCg_0(float3 c_4)
+{
+    float _S24 = c_4.x;
+    float _S25 = c_4.y;
+    float _S26 = c_4.z;
+    return float3(_S24 + _S25 - _S26, _S24 + _S26, _S24 - _S25 - _S26);
+}
+
+float3 uncompress_0(float3 c_5)
+{
+    return c_5 / float3(max(1.0f - luma_0(c_5), 9.9999997473787516e-05f)) ;
+}
+
+struct TAAOut_0
+{
+    float4 history_0 [[color(0)]];
+    float4 display_0 [[color(1)]];
+};
+
+struct _MatrixStorage_float4x4_ColMajornatural_0
+{
+    array<float4, int(4)> data_0;
+};
+
+struct TAAUniforms_natural_0
+{
+    _MatrixStorage_float4x4_ColMajornatural_0 invViewProjection_0;
+    _MatrixStorage_float4x4_ColMajornatural_0 prevViewProjection_0;
+    float4 params_0;
+};
+
+struct KernelContext_0
+{
+    texture2d<float, access::sample> history_1;
+    texture2d<float, access::sample> current_0;
+    TAAUniforms_natural_0 constant* taa_0;
+    sampler linearClamp_0;
+    texture2d<float, access::sample> depth_0;
+};
+
+[[fragment]] TAAOut_0 taa_fragment(float4 position_0 [[position]], texture2d<float, access::sample> history_2 [[texture(1)]], texture2d<float, access::sample> current_1 [[texture(0)]], TAAUniforms_natural_0 constant* taa_1 [[buffer(0)]], sampler linearClamp_1 [[sampler(0)]], texture2d<float, access::sample> depth_1 [[texture(2)]])
+{
+    thread KernelContext_0 kernelContext_0;
+    (&kernelContext_0)->history_1 = history_2;
+    (&kernelContext_0)->current_0 = current_1;
+    (&kernelContext_0)->taa_0 = taa_1;
+    (&kernelContext_0)->linearClamp_0 = linearClamp_1;
+    (&kernelContext_0)->depth_0 = depth_1;
+    float2 _S27 = float2(textureSize_0(history_2));
+    float2 _S28 = float2(textureSize_0(current_1));
+    float2 uv_1 = position_0.xy / _S27;
+    int2 _S29 = int2(uv_1 * _S28);
+    int2 last_0 = int2(_S28) - int2(int(1)) ;
+    float3 _S30 = float3(0.0f) ;
+    int y_0 = int(-1);
+    float3 m1_0 = _S30;
+    float3 m2_0 = _S30;
+    for(;;)
+    {
+        if(y_0 <= int(1))
+        {
+        }
+        else
+        {
+            break;
+        }
+        int x_0 = int(-1);
+        for(;;)
+        {
+            if(x_0 <= int(1))
+            {
+            }
+            else
+            {
+                break;
+            }
+            int3 _S31 = int3(uint3(uint2(clamp(_S29 + int2(x_0, y_0), int2(int(0)) , last_0)), 0U));
+            float3 c_6 = toYCoCg_0(compress_0((((&kernelContext_0)->current_0).read(vec<uint,2>(((_S31)).xy), uint(((_S31)).z))).xyz));
+            float3 m1_1 = m1_0 + c_6;
+            float3 m2_1 = m2_0 + c_6 * c_6;
+            x_0 = x_0 + int(1);
+            m1_0 = m1_1;
+            m2_0 = m2_1;
+        }
+        y_0 = y_0 + int(1);
+    }
+    float3 _S32 = float3(9.0f) ;
+    float3 mean_0 = m1_0 / _S32;
+    float3 sigma_0 = sqrt(max(m2_0 / _S32 - mean_0 * mean_0, _S30));
+    float3 center_1 = toYCoCg_0(compress_0((((&kernelContext_0)->current_0).sample(((&kernelContext_0)->linearClamp_0), (uv_1 + float2(- (&kernelContext_0)->taa_0->params_0.z, (&kernelContext_0)->taa_0->params_0.w) / _S28))).xyz));
+    int3 _S33 = int3(uint3(uint2(clamp(_S29, int2(int(0)) , last_0)), 0U));
+    float4 world_0 = (((float4(uv_1.x * 2.0f - 1.0f, 1.0f - uv_1.y * 2.0f, (((&kernelContext_0)->depth_0).read(vec<uint,2>(((_S33)).xy), uint(((_S33)).z)).x), 1.0f)) * (matrix<float,int(4),int(4)> ((&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(0)][int(0)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(1)][int(0)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(2)][int(0)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(3)][int(0)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(0)][int(1)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(1)][int(1)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(2)][int(1)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(3)][int(1)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(0)][int(2)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(1)][int(2)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(2)][int(2)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(3)][int(2)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(0)][int(3)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(1)][int(3)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(2)][int(3)], (&kernelContext_0)->taa_0->invViewProjection_0.data_0[int(3)][int(3)]))));
+    float4 prev_0 = (((float4(world_0.xyz / float3(world_0.w) , 1.0f)) * (matrix<float,int(4),int(4)> ((&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(0)][int(0)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(1)][int(0)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(2)][int(0)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(3)][int(0)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(0)][int(1)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(1)][int(1)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(2)][int(1)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(3)][int(1)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(0)][int(2)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(1)][int(2)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(2)][int(2)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(3)][int(2)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(0)][int(3)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(1)][int(3)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(2)][int(3)], (&kernelContext_0)->taa_0->prevViewProjection_0.data_0[int(3)][int(3)]))));
+    float _S34 = prev_0.w;
+    float2 prevUV_0 = float2(prev_0.x / _S34 * 0.5f + 0.5f, 0.5f - prev_0.y / _S34 * 0.5f);
+    bool valid_0;
+    if(((&kernelContext_0)->taa_0->params_0.y) > 0.5f)
+    {
+        valid_0 = _S34 > 0.0f;
+    }
+    else
+    {
+        valid_0 = false;
+    }
+    if(valid_0)
+    {
+        valid_0 = all(prevUV_0 >= (float2(0.0f) ));
+    }
+    else
+    {
+        valid_0 = false;
+    }
+    if(valid_0)
+    {
+        valid_0 = all(prevUV_0 <= (float2(1.0f) ));
+    }
+    else
+    {
+        valid_0 = false;
+    }
+    float3 result_0;
+    if(valid_0)
+    {
+        float3 _S35 = float3(1.25f)  * sigma_0;
+        result_0 = mix(clipToBox_0(toYCoCg_0(compress_0(sampleCatmullRom_0((&kernelContext_0)->history_1, (&kernelContext_0)->linearClamp_0, prevUV_0, _S27))), mean_0 - _S35, mean_0 + _S35), center_1, float3((&kernelContext_0)->taa_0->params_0.x) );
+    }
+    else
+    {
+        result_0 = center_1;
+    }
+    thread TAAOut_0 o_0;
+    float4 _S36 = float4(uncompress_0(max(fromYCoCg_0(result_0), _S30)), 1.0f);
+    (&o_0)->history_0 = _S36;
+    (&o_0)->display_0 = _S36;
+    return o_0;
+}
+} // namespace taa_fragment
+
+namespace bloom_downsample {
+float3 bloomTap_0(texture2d<float, access::sample> t_0, sampler s_0, float2 uv_0)
+{
+    return min(((t_0).sample((s_0), (uv_0))).xyz, float3(256.0f) );
+}
+
+float luma_0(float3 c_0)
+{
+    return dot(c_0, float3(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f));
+}
+
+struct pixelOutput_0
+{
+    float4 output_0 [[color(0)]];
+};
+
+struct BloomParams_0
+{
+    float4 source_0;
+    float4 target_0;
+};
+
+struct KernelContext_0
+{
+    BloomParams_0 constant* bloomParams_0;
+    texture2d<float, access::sample> src_0;
+    sampler linearClamp_0;
+};
+
+[[fragment]] pixelOutput_0 bloom_downsample(float4 position_0 [[position]], BloomParams_0 constant* bloomParams_1 [[buffer(0)]], texture2d<float, access::sample> src_1 [[texture(0)]], sampler linearClamp_1 [[sampler(0)]])
+{
+    thread KernelContext_0 kernelContext_0;
+    (&kernelContext_0)->bloomParams_0 = bloomParams_1;
+    (&kernelContext_0)->src_0 = src_1;
+    (&kernelContext_0)->linearClamp_0 = linearClamp_1;
+    float2 uv_1 = position_0.xy * (*bloomParams_1).target_0.xy;
+    float2 t_1 = (*bloomParams_1).source_0.zw;
+    float3 b_0 = bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(0.0f, 2.0f));
+    float3 d_0 = bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(-2.0f, 0.0f));
+    float3 e_0 = bloomTap_0(src_1, linearClamp_1, uv_1);
+    float3 f_0 = bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(2.0f, 0.0f));
+    float3 h_0 = bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(0.0f, -2.0f));
+    float3 _S1 = float3(0.25f) ;
+    float3 g0_0 = (bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(-1.0f, 1.0f)) + bloomTap_0(src_1, linearClamp_1, uv_1 + t_1) + bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(-1.0f, -1.0f)) + bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(1.0f, -1.0f))) * _S1;
+    float3 g1_0 = (bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(-2.0f, 2.0f)) + b_0 + d_0 + e_0) * _S1;
+    float3 g2_0 = (b_0 + bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(2.0f, 2.0f)) + e_0 + f_0) * _S1;
+    float3 g3_0 = (d_0 + e_0 + bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(-2.0f, -2.0f)) + h_0) * _S1;
+    float3 g4_0 = (e_0 + f_0 + h_0 + bloomTap_0(src_1, linearClamp_1, uv_1 + t_1 * float2(2.0f, -2.0f))) * _S1;
+    float3 result_0;
+    if(((*bloomParams_1).source_0.x) > 0.5f)
+    {
+        float w0_0 = 0.5f / (1.0f + luma_0(g0_0) / 16.0f);
+        float w1_0 = 0.125f / (1.0f + luma_0(g1_0) / 16.0f);
+        float w2_0 = 0.125f / (1.0f + luma_0(g2_0) / 16.0f);
+        float w3_0 = 0.125f / (1.0f + luma_0(g3_0) / 16.0f);
+        float w4_0 = 0.125f / (1.0f + luma_0(g4_0) / 16.0f);
+        result_0 = (g0_0 * float3(w0_0)  + g1_0 * float3(w1_0)  + g2_0 * float3(w2_0)  + g3_0 * float3(w3_0)  + g4_0 * float3(w4_0) ) / float3((w0_0 + w1_0 + w2_0 + w3_0 + w4_0)) ;
+    }
+    else
+    {
+        result_0 = g0_0 * float3(0.5f)  + (g1_0 + g2_0 + g3_0 + g4_0) * float3(0.125f) ;
+    }
+    pixelOutput_0 _S2 = { float4(result_0, 1.0f) };
+    return _S2;
+}
+} // namespace bloom_downsample
+
+namespace bloom_upsample {
+struct pixelOutput_0
+{
+    float4 output_0 [[color(0)]];
+};
+
+struct BloomParams_0
+{
+    float4 source_0;
+    float4 target_0;
+};
+
+struct KernelContext_0
+{
+    BloomParams_0 constant* bloomParams_0;
+    texture2d<float, access::sample> src_0;
+    sampler linearClamp_0;
+};
+
+[[fragment]] pixelOutput_0 bloom_upsample(float4 position_0 [[position]], BloomParams_0 constant* bloomParams_1 [[buffer(0)]], texture2d<float, access::sample> src_1 [[texture(0)]], sampler linearClamp_1 [[sampler(0)]])
+{
+    thread KernelContext_0 kernelContext_0;
+    (&kernelContext_0)->bloomParams_0 = bloomParams_1;
+    (&kernelContext_0)->src_0 = src_1;
+    (&kernelContext_0)->linearClamp_0 = linearClamp_1;
+    float2 uv_0 = position_0.xy * (*bloomParams_1).target_0.xy;
+    float2 t_0 = (*bloomParams_1).source_0.zw * float2((*bloomParams_1).source_0.y) ;
+    float _S1 = t_0.x;
+    float _S2 = - _S1;
+    float _S3 = t_0.y;
+    float _S4 = - _S3;
+    pixelOutput_0 _S5 = { float4((((src_1).sample((linearClamp_1), (uv_0))).xyz * float3(4.0f)  + (((src_1).sample((linearClamp_1), (uv_0 + float2(_S2, 0.0f)))).xyz + ((src_1).sample((linearClamp_1), (uv_0 + float2(_S1, 0.0f)))).xyz + ((src_1).sample((linearClamp_1), (uv_0 + float2(0.0f, _S4)))).xyz + ((src_1).sample((linearClamp_1), (uv_0 + float2(0.0f, _S3)))).xyz) * float3(2.0f)  + (((src_1).sample((linearClamp_1), (uv_0 + float2(_S2, _S4)))).xyz + ((src_1).sample((linearClamp_1), (uv_0 + float2(_S1, _S4)))).xyz + ((src_1).sample((linearClamp_1), (uv_0 + float2(_S2, _S3)))).xyz + ((src_1).sample((linearClamp_1), (uv_0 + float2(_S1, _S3)))).xyz)) / float3(16.0f) , 1.0f) };
+    return _S5;
+}
+} // namespace bloom_upsample
+
+namespace tonemap_fragment {
+uint2 textureSize_0(texture2d<float, access::sample> t_0)
+{
+    thread uint w_0;
+    thread uint h_0;
+    (*((&w_0)) = (t_0).get_width(0)),(*((&h_0)) = (t_0).get_height(0));
+    return uint2(w_0, h_0);
+}
+
+float luma_0(float3 c_0)
+{
+    return dot(c_0, float3(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f));
+}
+
+float3 acesFitted_0(float3 c_1)
+{
+    float3 _S1 = (((matrix<float,int(3),int(3)> (float3(0.59719002246856689f, 0.075999997556209564f, 0.028400000184774399f), float3(0.35457998514175415f, 0.9083399772644043f, 0.1338299959897995f), float3(0.048229999840259552f, 0.01565999910235405f, 0.83776998519897461f))) * (c_1)));
+    return saturate((((matrix<float,int(3),int(3)> (float3(1.6047500371932983f, -0.10208000242710114f, -0.0032699999865144491f), float3(-0.53108000755310059f, 1.1081299781799316f, -0.072760000824928284f), float3(-0.073669999837875366f, -0.0060499999672174454f, 1.0760200023651123f))) * ((_S1 * (_S1 + float3(0.024578599259257317f) ) - float3(9.053700341610238e-05f) ) / (_S1 * (float3(0.98372900485992432f)  * _S1 + float3(0.43295100331306458f) ) + float3(0.23808099329471588f) )))));
+}
+
+float3 linearToSRGB_0(float3 c_2)
+{
+    return select(float3(1.0549999475479126f)  * pow(c_2, float3(0.4166666567325592f) ) - float3(0.054999999701976776f) , c_2 * float3(12.920000076293945f) , c_2 <= (float3(0.0031308000907301903f) ));
+}
+
+struct pixelOutput_0
+{
+    float4 output_0 [[color(0)]];
+};
+
+struct Grading_0
+{
+    float4 whiteBalance_0;
+    float4 tone_0;
+    float4 shadowTint_0;
+    float4 highlightTint_0;
+};
+
+struct KernelContext_0
+{
+    texture2d<float, access::sample> hdr_0;
+    float4 constant* params_0;
+    texture2d<float, access::sample> bloom_0;
+    sampler linearClamp_0;
+    Grading_0 constant* g_0;
+};
+
+[[fragment]] pixelOutput_0 tonemap_fragment(float4 position_0 [[position]], texture2d<float, access::sample> hdr_1 [[texture(0)]], float4 constant* params_1 [[buffer(0)]], texture2d<float, access::sample> bloom_1 [[texture(1)]], sampler linearClamp_1 [[sampler(0)]], Grading_0 constant* g_1 [[buffer(1)]])
+{
+    thread KernelContext_0 kernelContext_0;
+    (&kernelContext_0)->hdr_0 = hdr_1;
+    (&kernelContext_0)->params_0 = params_1;
+    (&kernelContext_0)->bloom_0 = bloom_1;
+    (&kernelContext_0)->linearClamp_0 = linearClamp_1;
+    (&kernelContext_0)->g_0 = g_1;
+    float2 _S2 = position_0.xy;
+    int2 _S3 = int2(_S2);
+    uint2 _S4 = textureSize_0(hdr_1);
+    int2 last_0 = int2(_S4) - int2(int(1)) ;
+    int3 _S5 = int3(uint3(uint2(_S3), 0U));
+    float3 center_0 = ((hdr_1).read(vec<uint,2>(((_S5)).xy), uint(((_S5)).z))).xyz;
+    int2 _S6 = int2(int(1), int(0));
+    int2 _S7 = int2(int(0)) ;
+    int3 _S8 = int3(uint3(uint2(clamp(_S3 + _S6, _S7, last_0)), 0U));
+    int3 _S9 = int3(uint3(uint2(clamp(_S3 - _S6, _S7, last_0)), 0U));
+    int2 _S10 = int2(int(0), int(1));
+    int3 _S11 = int3(uint3(uint2(clamp(_S3 + _S10, _S7, last_0)), 0U));
+    int3 _S12 = int3(uint3(uint2(clamp(_S3 - _S10, _S7, last_0)), 0U));
+    float2 uv_0 = _S2 / float2(_S4);
+    float3 c_3 = mix(max(center_0 + (center_0 - (((hdr_1).read(vec<uint,2>(((_S8)).xy), uint(((_S8)).z))).xyz + ((hdr_1).read(vec<uint,2>(((_S9)).xy), uint(((_S9)).z))).xyz + ((hdr_1).read(vec<uint,2>(((_S11)).xy), uint(((_S11)).z))).xyz + ((hdr_1).read(vec<uint,2>(((_S12)).xy), uint(((_S12)).z))).xyz) * float3(0.25f) ) * float3((*params_1).y) , center_0 * float3(0.5f) ), ((bloom_1).sample((linearClamp_1), (uv_0))).xyz / float3(max(g_1->highlightTint_0.w, 1.0f)) , float3(g_1->tone_0.w) ) * float3((*params_1).x) ;
+    float _S13 = luma_0(c_3);
+    float3 _S14 = float3(0.18000000715255737f) ;
+    float3 c_4 = _S14 * pow(max(mix(c_3, float3(_S13)  * float3(0.62000000476837158f, 0.77999997138977051f, 1.0800000429153442f), float3(((*params_1).z * (1.0f - smoothstep(0.05000000074505806f, 0.5f, _S13)) * 0.75f)) ) * g_1->whiteBalance_0.xyz, float3(9.99999997475242708e-07f) ) / _S14, float3(g_1->tone_0.x) );
+    float y_0 = luma_0(c_4);
+    float2 d_0 = uv_0 - float2(0.5f) ;
+    pixelOutput_0 _S15 = { float4(linearToSRGB_0(acesFitted_0(max(mix(float3(y_0) , c_4, float3(g_1->tone_0.y) ), float3(0.0f) ) * mix(g_1->shadowTint_0.xyz, g_1->highlightTint_0.xyz, float3(smoothstep(0.05000000074505806f, 1.0f, y_0)) )) * float3((1.0f - g_1->tone_0.z * smoothstep(0.15000000596046448f, 0.75f, dot(d_0, d_0) * 2.0f))) ) + float3(((fract(52.982917785644531f * fract(dot(_S2, float2(0.067110560834407806f, 0.0058371499180793762f)))) - 0.5f) / 255.0f)) , 1.0f) };
+    return _S15;
+}
+} // namespace tonemap_fragment

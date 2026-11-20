@@ -42,6 +42,11 @@ Write scratch images to the session scratchpad, not the project. Standard views
 For detail, render at `2560x1600` and crop with `sips -c HEIGHT WIDTH --cropOffset Y X in.png --out crop.png`.
 Compare with and without a feature where possible (`--no-post`, env vars in CLAUDE.md).
 
+For a before/after comparison that should look the same (a refactor, a shader port), render both
+with `LEGGARA_FIXED_CLOCK=1`: frames then run on a fixed clock, so any pixel difference comes from
+the change. Two identical runs differ by under 0.1/255 on average; the storm view (random lightning)
+and the procedural grass/tree fallback (random placement order) stay noisy.
+
 ## 3. Look at every image
 
 Read the PNGs and check for: black or blown-out areas, banding, repeating patterns, hard seams,
