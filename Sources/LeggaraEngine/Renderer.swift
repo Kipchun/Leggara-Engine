@@ -74,7 +74,7 @@ enum VegetationConfig {
     static let grassLayers: [(cell: Float, inner: Float, outer: Float)] = [(0.18, 0, 35), (0.45, 35, 90)]
     static let windDirection = simd_normalize(SIMD2<Float>(0.92, 0.39))
     static let bladeVertices = 7      // triangle strip per blade
-    static let treeVertices = 108     // triangle list per tree
+    static let treeVertices = 486     // triangle list per tree (trunk + 5 branch tiers)
 }
 
 /// Must match `ShadowUniforms` (Terrain/Vegetation/Water.metal).
@@ -236,7 +236,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var bakedLightDirection = SIMD3<Float>(0, 1, 0)
     private var rebake: (direction: SIMD3<Float>, slice: Int)? = nil
     private static let rebakeSlices = 8
-    /// Procedural terrain materials (grass, rock, sand, dirt, snow): color, and bump/roughness/height.
+    /// Terrain materials (grass, rock, sand, dirt, snow, wet sand): color + AO, and normal/roughness/height.
+    /// Photographed textures where available (`TerrainTextures`), procedural otherwise.
     private let materialAlbedo: MTLTexture
     private let materialSurface: MTLTexture
 
@@ -264,7 +265,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let grassBlades: [MTLBuffer]
     private let grassArgs: [MTLBuffer]
     private let trees: MTLBuffer
+    /// Indirect draw arguments, 5 words (20 bytes) per tree type; the GPU writes the instance counts.
     private let treeArgs: MTLBuffer
+    /// Tree models from resources/mesh (nil: the procedural conifer is drawn instead).
+    private let treeMeshes: TreeMeshSet?
+    /// Slots per tree type in `trees`: type k's instances start at k * treeCapacity.
+    private let treeCapacity: Int
+    /// Per frame, the trees inside each view (0: camera, 1-3: shadow cascades), so no pass draws
+    /// trees it can't see. Same layout per view as `trees`, and draw arguments as in `treeArgs`;
+    /// `treeArgsZero` resets them (instance counts zero) before the cull pass counts them up.
+    private let treeCullPipeline: MTLComputePipelineState
+    private let culledTrees: MTLBuffer
+    private let culledTreeArgs: MTLBuffer
+    private let treeArgsZero: MTLBuffer
+    private static let treeViews = 4
 
     // Object shadows (cascaded shadow map, sun's point of view)
     private let shadowMap: MTLTexture
@@ -380,7 +394,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             waterPipeline = try pipeline(waterLibrary, "water_fullscreen_vertex", "water_fragment", color: hdr)
             let vegetationLibrary = try Renderer.makeLibrary(device: device, named: "Vegetation")
             grassPipeline = try pipeline(vegetationLibrary, "grass_vertex", "grass_fragment", color: hdr, depth: depthPixelFormat)
-            treePipeline = try pipeline(vegetationLibrary, "tree_vertex", "tree_fragment", color: hdr, depth: depthPixelFormat)
+            let meshes = TreeMeshes.load(device: device, queue: queue)
+            treeMeshes = meshes
+            if meshes != nil {
+                treePipeline = try pipeline(vegetationLibrary, "tree_mesh_vertex", "tree_mesh_fragment", color: hdr, depth: depthPixelFormat)
+            } else {
+                treePipeline = try pipeline(vegetationLibrary, "tree_vertex", "tree_fragment", color: hdr, depth: depthPixelFormat)
+            }
             // Depth-only versions for the shadow map (same vertex shaders, the sun's view instead of the camera's).
             func depthOnly(_ vertex: String) throws -> MTLRenderPipelineState {
                 let desc = MTLRenderPipelineDescriptor()
@@ -388,7 +408,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                 desc.depthAttachmentPixelFormat = .depth32Float
                 return try device.makeRenderPipelineState(descriptor: desc)
             }
-            treeShadowPipeline = try depthOnly("tree_vertex")
+            if meshes != nil {
+                // Mesh trees need a fragment stage in the shadow pass too, for the leaf cut-outs.
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vegetationLibrary.makeFunction(name: "tree_mesh_vertex")
+                desc.fragmentFunction = vegetationLibrary.makeFunction(name: "tree_mesh_shadow_fragment")
+                desc.depthAttachmentPixelFormat = .depth32Float
+                treeShadowPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            } else {
+                treeShadowPipeline = try depthOnly("tree_vertex")
+            }
             grassShadowPipeline = try depthOnly("grass_vertex")
             // Ray-march pass: writes (light, transmittance) into a half-res float target.
             cloudPipeline = try pipeline(cloudLibrary, "fullscreen_vertex", "clouds_fragment", color: .rgba16Float)
@@ -431,7 +460,17 @@ final class Renderer: NSObject, MTKViewDelegate {
 
             grassGeneratePipeline = try compute(vegetationLibrary, "grass_generate")
             var grassArgsInit: [UInt32] = [UInt32(VegetationConfig.bladeVertices), 0, 0, 0]
-            var treeArgsInit: [UInt32] = [UInt32(VegetationConfig.treeVertices), 0, 0, 0]
+            // Per type: index count, instance count, first index, base vertex, base instance (an
+            // indexed draw). The procedural tree uses the first four words as a plain draw instead
+            // (vertex count, instance count, first vertex, base instance), so its slots stay zero.
+            var treeArgsInit: [UInt32]
+            if let meshes {
+                treeArgsInit = meshes.parts.flatMap { [$0.indexCount, 0, $0.indexStart, UInt32(bitPattern: $0.baseVertex), 0] }
+            } else {
+                treeArgsInit = [UInt32(VegetationConfig.treeVertices), 0, 0, 0, 0]
+            }
+            let treeTypes = treeArgsInit.count / 5
+            treeCapacity = VegetationConfig.maxTrees / treeTypes
             var bladeBuffers: [MTLBuffer] = [], argBuffers: [MTLBuffer] = []
             for _ in VegetationConfig.grassLayers {
                 guard let b = device.makeBuffer(length: VegetationConfig.maxBlades * 32, options: .storageModePrivate),
@@ -440,13 +479,22 @@ final class Renderer: NSObject, MTKViewDelegate {
                 argBuffers.append(a)
             }
             guard let treeBuffer = device.makeBuffer(length: VegetationConfig.maxTrees * 32, options: .storageModePrivate),
-                  let tArgs = device.makeBuffer(bytes: &treeArgsInit, length: 16, options: .storageModeShared) else { return nil }
+                  let tArgs = device.makeBuffer(bytes: &treeArgsInit, length: treeArgsInit.count * 4, options: .storageModeShared) else { return nil }
             grassBlades = bladeBuffers
             grassArgs = argBuffers
             trees = treeBuffer
             treeArgs = tArgs
+            let viewArgs = Array(repeating: treeArgsInit, count: Renderer.treeViews).flatMap { $0 }
+            guard let culled = device.makeBuffer(length: Renderer.treeViews * VegetationConfig.maxTrees * 32, options: .storageModePrivate),
+                  let cArgs = device.makeBuffer(length: viewArgs.count * 4, options: .storageModePrivate),
+                  let zero = device.makeBuffer(bytes: viewArgs, length: viewArgs.count * 4, options: .storageModeShared) else { return nil }
+            culledTrees = culled
+            culledTreeArgs = cArgs
+            treeArgsZero = zero
+            treeCullPipeline = try compute(vegetationLibrary, "trees_cull")
             try Renderer.placeTrees(device: device, queue: queue, heightMap: hm, noise: noise,
-                                    pipeline: try compute(vegetationLibrary, "trees_generate"), trees: treeBuffer, args: tArgs)
+                                    pipeline: try compute(vegetationLibrary, "trees_generate"), trees: treeBuffer, args: tArgs,
+                                    types: treeTypes)
             let materialLibrary = try Renderer.makeLibrary(device: device, named: "Materials")
             guard let materials = Renderer.generateMaterials(device: device, queue: queue,
                                                              pipeline: try compute(materialLibrary, "generate_material")) else { return nil }
@@ -618,13 +666,33 @@ final class Renderer: NSObject, MTKViewDelegate {
         return out
     }
 
+    /// Draws the trees inside `view` (0: camera, 1-3: shadow cascades): an indexed instanced draw per
+    /// model, or the procedural conifer. The pipeline and uniforms (buffer 0) are already set.
+    private func drawTrees(_ enc: MTLRenderCommandEncoder, view: Int) {
+        let types = treeMeshes?.parts.count ?? 1
+        let firstSlot = view * types   // this view's first (type) block in culledTrees / culledTreeArgs
+        guard let meshes = treeMeshes else {
+            enc.setVertexBuffer(culledTrees, offset: firstSlot * treeCapacity * 32, index: 1)
+            enc.drawPrimitives(type: .triangle, indirectBuffer: culledTreeArgs, indirectBufferOffset: firstSlot * 20)
+            return
+        }
+        enc.setVertexBuffer(meshes.vertices, offset: 0, index: 2)
+        enc.setFragmentTexture(meshes.texture, index: view == 0 ? 5 : 0)
+        for t in 0..<types {
+            enc.setVertexBuffer(culledTrees, offset: (firstSlot + t) * treeCapacity * 32, index: 1)
+            enc.drawIndexedPrimitives(type: .triangle, indexType: .uint32, indexBuffer: meshes.indices, indexBufferOffset: 0,
+                                      indirectBuffer: culledTreeArgs, indirectBufferOffset: (firstSlot + t) * 20)
+        }
+    }
+
     /// Scatters the trees once (they don't move): one candidate per 4.5 m cell, kept where forests grow.
     private static func placeTrees(device: MTLDevice, queue: MTLCommandQueue, heightMap: MTLTexture, noise: MTLTexture,
-                                   pipeline: MTLComputePipelineState, trees: MTLBuffer, args: MTLBuffer) throws {
+                                   pipeline: MTLComputePipelineState, trees: MTLBuffer, args: MTLBuffer, types: Int) throws {
         var u = VegetationUniforms(viewProjection: matrix_identity_float4x4, cameraPosition: .zero,
                                    sunDirection: SIMD4(0, 1, 0, TerrainConfig.waterLevel), sunColor: .zero,
                                    terrain: [TerrainConfig.sizeMeters / 2, TerrainConfig.metersPerCell, 0, 0], wind: .zero)
-        var maxTrees = UInt32(VegetationConfig.maxTrees)
+        var maxTrees = UInt32(VegetationConfig.maxTrees / types)   // per type
+        var typeCount = UInt32(types)
         let n = Int(TerrainConfig.sizeMeters / 4.5)
         guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return }
         enc.setComputePipelineState(pipeline)
@@ -632,6 +700,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setBuffer(trees, offset: 0, index: 1)
         enc.setBuffer(args, offset: 0, index: 2)
         enc.setBytes(&maxTrees, length: 4, index: 3)
+        enc.setBytes(&typeCount, length: 4, index: 4)
         enc.setTexture(heightMap, index: 0)
         enc.setTexture(noise, index: 1)
         enc.dispatchThreads(MTLSize(width: n, height: n, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
@@ -639,15 +708,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         cmd.commit()
         cmd.waitUntilCompleted()
         // Clamp in case more trees qualified than the buffer holds.
-        let count = args.contents().advanced(by: 4).assumingMemoryBound(to: UInt32.self)
-        count.pointee = min(count.pointee, maxTrees)
-        print("Trees placed: \(count.pointee)")
+        var counts: [UInt32] = []
+        for t in 0..<types {
+            let count = args.contents().advanced(by: t * 20 + 4).assumingMemoryBound(to: UInt32.self)
+            count.pointee = min(count.pointee, maxTrees)
+            counts.append(count.pointee)
+        }
+        print("Trees placed: \(counts.reduce(0, +))" + (types > 1 ? " (\(counts.map(String.init).joined(separator: " + ")))" : ""))
     }
 
-    /// Builds the five procedural terrain materials (512², with mipmaps for distant ground).
+    /// Builds the six terrain materials (1024², with mipmaps for distant ground): procedural first,
+    /// then the photographed texture sets overwrite the layers they cover.
     private static func generateMaterials(device: MTLDevice, queue: MTLCommandQueue,
                                           pipeline: MTLComputePipelineState) -> (albedo: MTLTexture, surface: MTLTexture)? {
-        let size = 512, layers = 5
+        let size = 1024, layers = 6
         let desc = MTLTextureDescriptor()
         desc.textureType = .type2DArray
         desc.pixelFormat = .rgba8Unorm
@@ -667,6 +741,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.endEncoding()
         guard let blit = cmd.makeBlitCommandEncoder() else { return nil }
+        _ = TerrainTextures.upload(albedo: albedo, surface: surface, device: device, blit: blit)
         blit.generateMipmaps(for: albedo)
         blit.generateMipmaps(for: surface)
         blit.endEncoding()
@@ -1104,6 +1179,25 @@ final class Renderer: NSObject, MTKViewDelegate {
         cascadeMatrices = matrices
         var shadows = ShadowUniforms(cascades: (matrices[0], matrices[1], matrices[2]), splits: fitted.splits,
                                      texel: [cascadeTexels[0], cascadeTexels[1], cascadeTexels[2], 0])
+
+        // Tree culling: for the camera and each cascade, keep only the trees inside its view.
+        let treeTypes = treeArgsZero.length / (20 * Renderer.treeViews)
+        guard let resetBlit = commandBuffer.makeBlitCommandEncoder() else { return }
+        resetBlit.copy(from: treeArgsZero, sourceOffset: 0, to: culledTreeArgs, destinationOffset: 0, size: treeArgsZero.length)
+        resetBlit.endEncoding()
+        guard let cullEncoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        var cullViews = [viewProjection, matrices[0], matrices[1], matrices[2]]
+        var cullInfo = SIMD4<UInt32>(UInt32(treeCapacity), UInt32(treeTypes), UInt32(Renderer.treeViews), treeMeshes != nil ? 1 : 0)
+        cullEncoder.setComputePipelineState(treeCullPipeline)
+        cullEncoder.setBuffer(trees, offset: 0, index: 0)
+        cullEncoder.setBuffer(culledTrees, offset: 0, index: 1)
+        cullEncoder.setBuffer(culledTreeArgs, offset: 0, index: 2)
+        cullEncoder.setBytes(&cullViews, length: MemoryLayout<float4x4>.stride * cullViews.count, index: 3)
+        cullEncoder.setBytes(&cullInfo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 4)
+        cullEncoder.setBuffer(treeArgs, offset: 0, index: 5)
+        cullEncoder.dispatchThreads(MTLSize(width: treeCapacity, height: treeTypes, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        cullEncoder.endEncoding()
         for i in redraw {
             let matrix = matrices[i]
             let pass = MTLRenderPassDescriptor()
@@ -1119,8 +1213,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setDepthBias(1, slopeScale: 2, clamp: 0.01)   // keeps surfaces from shadowing themselves
             enc.setRenderPipelineState(treeShadowPipeline)
             enc.setVertexBytes(&sunView, length: MemoryLayout<VegetationUniforms>.stride, index: 0)
-            enc.setVertexBuffer(trees, offset: 0, index: 1)
-            enc.drawPrimitives(type: .triangle, indirectBuffer: treeArgs, indirectBufferOffset: 0)
+            drawTrees(enc, view: i + 1)
             if i == 0 && !underwater {
                 // Only the near grass layer: blade shadows can't be seen further away.
                 enc.setRenderPipelineState(grassShadowPipeline)
@@ -1179,7 +1272,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Trees, then grass (one indirect draw each: the GPU decided how many instances).
         sceneEncoder.setRenderPipelineState(treePipeline)
         sceneEncoder.setVertexBytes(&vegetation, length: MemoryLayout<VegetationUniforms>.stride, index: 0)
-        sceneEncoder.setVertexBuffer(trees, offset: 0, index: 1)
         sceneEncoder.setFragmentBytes(&vegetation, length: MemoryLayout<VegetationUniforms>.stride, index: 0)
         sceneEncoder.setFragmentTexture(cloudShadowMap, index: 0)
         sceneEncoder.setFragmentTexture(skyViewLUT, index: 1)
@@ -1187,7 +1279,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         sceneEncoder.setFragmentTexture(cloudNoise, index: 3)
         sceneEncoder.setFragmentTexture(shadowMap, index: 4)
         sceneEncoder.setFragmentBytes(&shadows, length: MemoryLayout<ShadowUniforms>.stride, index: 1)
-        sceneEncoder.drawPrimitives(type: .triangle, indirectBuffer: treeArgs, indirectBufferOffset: 0)
+        drawTrees(sceneEncoder, view: 0)
         if !underwater {
             sceneEncoder.setRenderPipelineState(grassPipeline)
             sceneEncoder.setVertexBytes(&maxBlades, length: 4, index: 2)

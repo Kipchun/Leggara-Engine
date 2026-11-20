@@ -112,7 +112,12 @@ static bool outsideView(float3 p, float4x4 vp, float margin) {
 
 constexpr sampler terrainLightingSampler(filter::linear, address::clamp_to_edge);
 
+// `wrap`: how far light reaches around the surface (0 = plain Lambert). A tree crown is a volume of
+// needles, not a hard shell, so its far side still catches some sun. `sheen`: strength of the waxy
+// highlight on grass blades. `leak`: fraction of sunlight that still gets through the shadow of
+// other branches; a crown is full of gaps, so its shaded side isn't fully cut off from the sun.
 static float3 shadeVegetation(float3 p, float3 n, float3 albedo, float occlusion, float translucency,
+                              float wrap, float sheen, float leak,
                               constant VegetationUniforms &u, texture2d<float> cloudShadow,
                               texture2d<float> skyView, texture2d<float> terrainLighting,
                               constant ShadowUniforms &shadows, depth2d_array<float> shadowMap) {
@@ -128,18 +133,23 @@ static float3 shadeVegetation(float3 p, float3 n, float3 albedo, float occlusion
     float2 tuv = ((p.xz + halfSize) / cell + 0.5f) / float(terrainLighting.get_width());
     float4 tl = terrainLighting.sample(terrainLightingSampler, tuv);
     sun *= saturate((p.y - tl.r) / (1.0f + tl.g * 0.03f) + 0.5f);
-    sun *= objectShadow(p, n, dist, shadows, shadowMap);
+    sun *= mix(objectShadow(p, n, dist, shadows, shadowMap), 1.0f, leak);
     float ao = tl.b * occlusion;
 
     // Diffuse, plus light coming through thin leaves/blades when lit from behind.
-    float NdotL = saturate(dot(n, L));
+    float NdotL = saturate((dot(n, L) + wrap) / (1.0f + wrap));
+    float3 H = normalize(L + V);
+    float highlight = sheen * pow(saturate(dot(n, H)), 24.0f) * NdotL;
     float backlight = translucency * pow(saturate(dot(-V, L)), 3.0f);
+    // A blade or needle is thin: the face turned away from the sun still glows with light passing
+    // through it, so it doesn't drop to near-black (which read as dark specks across a meadow).
+    float through = translucency * 0.5f * saturate(-dot(n, L));
     float3 skyUp = sampleSky(float3(0, 1, 0), L, skyView);
     // Light scattered and bounced around inside the grass/canopy: even a shaded blade facing away
     // from the sun gets some, so it stays dark green rather than black.
     float scattered = translucency * (0.06f + 0.10f * sun) * u.sunColor.w;
-    float3 light = u.sunColor.rgb * (sun * (NdotL + backlight) + scattered) + skyUp * M_PI_F * ao * u.terrain.w;
-    float3 color = albedo / M_PI_F * light;
+    float3 light = u.sunColor.rgb * (sun * (NdotL + backlight + through) + scattered) + skyUp * M_PI_F * ao * u.terrain.w;
+    float3 color = albedo / M_PI_F * light + u.sunColor.rgb * sun * highlight;
 
     float3 fogColor = sampleSky(normalize(float3(-V.x, max(-V.y, 0.03f), -V.z)), L, skyView);
     return mix(color, fogColor, 1.0f - exp(-dist * u.wind.w));
@@ -194,8 +204,12 @@ kernel void grass_generate(constant VegetationUniforms &u [[buffer(0)]],
     uint index = atomic_fetch_add_explicit(&args[1], 1u, memory_order_relaxed);
     if (index >= maxBlades) return;
     float4 r2 = hash4(wc, 77u);
+    // Color variation: mostly per patch (a few meters across), a little per blade, so the field
+    // shows lusher and drier areas instead of uniform salt-and-pepper noise.
+    float tint = noise.sample(linearRepeat, float3(xz / 14.0f, 0.61f)).g;
+    float variation = saturate(mix(r2.y, smoothstep(0.3f, 0.8f, tint), 0.6f));
     blades[index].base = float4(root, height);
-    blades[index].shape = float4(r2.x * 2.0f * M_PI_F, cellSize * 0.35f, r2.y, r2.z * 6.28f);
+    blades[index].shape = float4(r2.x * 2.0f * M_PI_F, cellSize * 0.35f, variation, r2.z * 6.28f);
 }
 
 struct GrassOut {
@@ -237,7 +251,9 @@ vertex GrassOut grass_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 
     out.position = u.viewProjection * float4(p, 1.0f);
     out.worldPos = p;
-    out.normal = normalize(forward + float3(0, 0.6f, 0) + float3(windDir.x, 0, windDir.y) * bend);
+    // Blades are folded along their midrib: tilting the normal across the width rounds the shading
+    // instead of lighting each blade as one flat card.
+    out.normal = normalize(forward + float3(0, 0.6f, 0) + float3(windDir.x, 0, windDir.y) * bend + right * side * 0.5f);
     out.t = t;
     out.variation = b.shape.z;
     return out;
@@ -251,12 +267,18 @@ fragment float4 grass_fragment(GrassOut in [[stage_in]],
                                depth2d_array<float> shadowMap [[texture(4)]],
                                constant ShadowUniforms &shadows [[buffer(1)]],
                                bool frontFacing [[front_facing]]) {
-    float3 n = normalize(in.normal) * (frontFacing ? 1.0f : -1.0f);
+    // Turn the normal towards the viewer for the blade's back face, but only sideways: flipping the
+    // whole vector would also point its upward tilt into the ground and turn the blade black.
+    float3 n = normalize(in.normal);
+    if (!frontFacing) n.xz = -n.xz;
     float3 root = mix(float3(0.17f, 0.24f, 0.08f), float3(0.24f, 0.29f, 0.11f), in.variation);
     float3 tip = mix(float3(0.32f, 0.42f, 0.17f), float3(0.44f, 0.45f, 0.23f), in.variation * in.variation * in.variation);
+    // The driest patches have straw-colored tips.
+    float3 straw = float3(0.52f, 0.48f, 0.28f);
+    tip = mix(tip, straw, smoothstep(0.75f, 1.0f, in.variation) * smoothstep(0.5f, 1.0f, in.t));
     float3 albedo = srgbToLinear(mix(root, tip, in.t));
     float occlusion = mix(0.35f, 1.0f, in.t);   // the base of a blade is shaded by its neighbors
-    float3 c = shadeVegetation(in.worldPos, n, albedo, occlusion, 0.6f, u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
+    float3 c = shadeVegetation(in.worldPos, n, albedo, occlusion, 0.6f, 0.0f, 0.12f, 0.0f, u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
     return float4(c, 1.0f);
 }
 
@@ -267,7 +289,8 @@ fragment float4 grass_fragment(GrassOut in [[stage_in]],
 kernel void trees_generate(constant VegetationUniforms &u [[buffer(0)]],
                            device Tree *trees [[buffer(1)]],
                            device atomic_uint *args [[buffer(2)]],
-                           constant uint &maxTrees [[buffer(3)]],
+                           constant uint &maxTrees [[buffer(3)]],     // per tree type
+                           constant uint &typeCount [[buffer(4)]],    // tree models (1 = procedural conifer)
                            texture2d<float, access::read> heightMap [[texture(0)]],
                            texture3d<float> noise [[texture(1)]],
                            uint2 gid [[thread_position_in_grid]]) {
@@ -286,11 +309,56 @@ kernel void trees_generate(constant VegetationUniforms &u [[buffer(0)]],
                * (1.0f - smoothstep(110.0f, 130.0f, h));
     if (r.z > forest * 0.85f + lone) return;
 
-    uint index = atomic_fetch_add_explicit(&args[1], 1u, memory_order_relaxed);
-    if (index >= maxTrees) return;
+    // Each tree type has its own block of `maxTrees` slots and its own indirect draw arguments
+    // (5 words each, the layout of an indexed draw; the instance count is the second word).
     float4 r2 = hash4(int2(gid), 1337u);
-    trees[index].base = float4(xz.x, h - 0.3f, xz.y, mix(0.7f, 1.35f, r.w));
+    uint type = min(uint(r2.w * float(typeCount)), typeCount - 1u);
+    uint index = atomic_fetch_add_explicit(&args[type * 5u + 1u], 1u, memory_order_relaxed);
+    if (index >= maxTrees) return;
+    index += type * maxTrees;
+    // Mesh trees are about 9 m tall as modeled; the procedural conifer about 13.5 m.
+    float2 sizeRange = typeCount > 1u ? float2(0.85f, 1.35f) : float2(0.7f, 1.35f);
+    trees[index].base = float4(xz.x, h - (typeCount > 1u ? 0.15f : 0.3f), xz.y, mix(sizeRange.x, sizeRange.y, r.w));
     trees[index].shape = float4(r2.x * 6.28f, r2.y, r2.z * 6.28f, 0.0f);
+}
+
+// Per frame: copies the trees inside each view into that view's list (culledTrees), counting them in
+// its draw arguments. Views: camera, then the shadow cascades. A tree is kept if its bounding sphere
+// is inside all six planes of the view (taken from the view-projection matrix; works for the
+// camera's perspective and the cascades' orthographic projections alike).
+// info: x slots per type, y tree types, z views, w 1 = mesh trees (else the procedural conifer).
+kernel void trees_cull(const device Tree *trees [[buffer(0)]],
+                       device Tree *culled [[buffer(1)]],
+                       device atomic_uint *args [[buffer(2)]],
+                       constant float4x4 *views [[buffer(3)]],
+                       constant uint4 &info [[buffer(4)]],
+                       const device uint *placed [[buffer(5)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    uint type = gid.y, slot = gid.x, capacity = info.x, types = info.y;
+    if (type >= types || slot >= placed[type * 5u + 1u]) return;
+    Tree tree = trees[type * capacity + slot];
+    float s = tree.base.w;
+    // Mesh trees: ~9 m tall, ~2.8 m crown radius. Procedural conifer: ~13.5 m tall, ~3 m radius.
+    // A little extra for the sway.
+    float3 center = tree.base.xyz + float3(0.0f, (info.w == 1u ? 4.5f : 6.75f) * s, 0.0f);
+    float radius = (info.w == 1u ? 5.8f : 7.6f) * s;
+    for (uint v = 0; v < info.z; v++) {
+        float4x4 m = views[v];
+        float4 r0 = float4(m[0][0], m[1][0], m[2][0], m[3][0]);
+        float4 r1 = float4(m[0][1], m[1][1], m[2][1], m[3][1]);
+        float4 r2 = float4(m[0][2], m[1][2], m[2][2], m[3][2]);
+        float4 r3 = float4(m[0][3], m[1][3], m[2][3], m[3][3]);
+        float4 planes[6] = { r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2 };   // Metal depth is 0...1
+        bool inside = true;
+        for (uint k = 0; k < 6 && inside; k++) {
+            float4 pl = planes[k];
+            inside = dot(pl.xyz, center) + pl.w >= -radius * length(pl.xyz);
+        }
+        if (!inside) continue;
+        uint list = v * types + type;
+        uint index = atomic_fetch_add_explicit(&args[list * 5u + 1u], 1u, memory_order_relaxed);
+        culled[list * capacity + index] = tree;
+    }
 }
 
 struct TreeOut {
@@ -300,16 +368,17 @@ struct TreeOut {
     float heightFraction;
     float foliage;        // 1 for needles, 0 for the trunk
     float variation;
+    float radial;         // 0 at a tier's center (by the trunk), 1 at its branch tips
+    float branch;         // angle around the tier in branch units: whole numbers lie on a branch
 };
 
-// A conifer from 108 vertices (triangle list): a 6-sided trunk (36) and three cones of
-// foliage (3 × 8 sides × 3 = 72) whose rims are jagged so the silhouette isn't too perfect.
-constant float4 treeCones[3] = {
-    // x: base height, y: tip height, z: base radius (m, before scaling)
-    float4(2.0f, 7.5f, 2.7f, 0.0f),
-    float4(4.8f, 10.5f, 2.1f, 0.0f),
-    float4(7.6f, 13.0f, 1.4f, 0.0f),
-};
+// A conifer from 486 vertices (triangle list): a 6-sided trunk (36) and five tiers of drooping
+// branches (5 × 90). Each tier is a fan from the trunk to a middle ring plus a band out to the rim.
+// The rim alternates long and short branch tips and sags under its own weight, which gives the
+// jagged, layered spruce silhouette instead of a smooth cone.
+constant uint treeTiers = 5;
+constant uint treeSides = 10;
+constant float treeHeight = 13.5f;   // tip of the top tier before scaling (m)
 
 vertex TreeOut tree_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                            constant VegetationUniforms &u [[buffer(0)]],
@@ -317,44 +386,75 @@ vertex TreeOut tree_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     Tree tree = trees[iid];
     float s = tree.base.w;
     float3 local, normal;
-    float foliage;
+    float foliage, radial = 0.0f, branch = 0.0f;
     if (vid < 36) {
         // Trunk: 6 quads.
         uint quad = vid / 6, corner = vid % 6;
         const uint2 pick[6] = { uint2(0, 0), uint2(1, 0), uint2(0, 1), uint2(1, 0), uint2(1, 1), uint2(0, 1) };
         uint2 c = pick[corner];
         float a = (float(quad + c.x) / 6.0f) * 2.0f * M_PI_F;
-        float radius = 0.28f * (c.y == 1 ? 0.6f : 1.0f);
-        local = float3(cos(a) * radius, c.y == 1 ? 4.0f : 0.0f, sin(a) * radius);
+        float radius = 0.28f * (c.y == 1 ? 0.5f : 1.0f);
+        local = float3(cos(a) * radius, c.y == 1 ? 9.0f : 0.0f, sin(a) * radius);
         normal = float3(cos(a), 0.0f, sin(a));
         foliage = 0.0f;
     } else {
         uint v = vid - 36;
-        uint cone = v / 24, tri = (v % 24) / 3, corner = v % 3;
-        float4 c = treeCones[cone];
-        if (corner == 2) {
-            local = float3(0.0f, c.y, 0.0f);
-            float a = (float(tri) + 0.5f) / 8.0f * 2.0f * M_PI_F;
-            normal = normalize(float3(cos(a), 0.6f, sin(a)));
+        uint perTier = treeSides * 9;
+        uint tier = v / perTier, tri = (v % perTier) / 3, corner = v % 3;
+        float f = float(tier) / float(treeTiers - 1);
+        // Tiers get smaller and closer together towards the top; the top one ends in a spike.
+        float base = mix(1.9f, 9.4f, f);
+        float top = base + (tier == treeTiers - 1 ? 4.1f : 3.1f);
+        float R = mix(3.0f, 1.1f, f) * (0.9f + 0.2f * tree.shape.y);
+
+        // Which ring (0 center, 1 middle, 2 rim) and which branch this corner sits on.
+        uint ring, side;
+        if (tri < treeSides) {
+            ring = corner == 0 ? 0u : 1u;
+            side = tri + (corner == 2 ? 1u : 0u);
         } else {
-            uint side = tri + corner;
-            float a = float(side) / 8.0f * 2.0f * M_PI_F + float(cone) * 0.4f;
-            float jag = 0.75f + 0.5f * hash4(int2(int(iid), int(side % 8 + cone * 8)), 5u).x;
-            local = float3(cos(a) * c.z * jag, c.x - 0.4f * jag, sin(a) * c.z * jag);
-            normal = normalize(float3(cos(a), 0.45f, sin(a)));
+            uint q = (tri - treeSides) / 2;
+            const uint2 quadCorners[6] = { uint2(1, 0), uint2(2, 0), uint2(2, 1), uint2(1, 0), uint2(2, 1), uint2(1, 1) };
+            uint2 qc = quadCorners[((tri - treeSides) & 1u) * 3 + corner];
+            ring = qc.x;
+            side = q + qc.y;
+        }
+        float a = float(side) / float(treeSides) * 2.0f * M_PI_F + float(tier) * 0.9f;
+        // Long and short branches alternate, each with its own random length.
+        float h = hash4(int2(int(iid), int((side % treeSides) + tier * treeSides)), 5u).x;
+        float spoke = ((side & 1u) ? 0.72f : 1.0f) * (0.82f + 0.36f * h);
+        if (ring == 0) {
+            float ac = (float(tri) + 0.5f) / float(treeSides) * 2.0f * M_PI_F + float(tier) * 0.9f;
+            local = float3(0.0f, top, 0.0f);
+            normal = normalize(float3(cos(ac), 1.6f, sin(ac)));
+            branch = float(tri) + 0.5f;
+        } else if (ring == 1) {
+            // The middle ring sits above the straight line from center to rim: branches rise from
+            // the trunk, then bend down towards their tips.
+            local = float3(cos(a) * R * 0.5f * spoke, mix(top, base, 0.42f), sin(a) * R * 0.5f * spoke);
+            normal = normalize(float3(cos(a), 1.0f, sin(a)));
+            radial = 0.5f;
+            branch = float(side);
+        } else {
+            local = float3(cos(a) * R * spoke, base - 0.7f * spoke * spoke, sin(a) * R * spoke);
+            normal = normalize(float3(cos(a), 0.3f, sin(a)));
+            radial = 1.0f;
+            branch = float(side);
         }
         foliage = 1.0f;
     }
 
     // Rotate and scale, then a gentle sway that grows towards the top.
     float rot = tree.shape.x;
-    float2x2 R = float2x2(float2(cos(rot), sin(rot)), float2(-sin(rot), cos(rot)));
-    local.xz = R * local.xz;
-    normal.xz = R * normal.xz;
-    float heightFraction = local.y / 13.0f;
+    float2x2 Rm = float2x2(float2(cos(rot), sin(rot)), float2(-sin(rot), cos(rot)));
+    local.xz = Rm * local.xz;
+    normal.xz = Rm * normal.xz;
+    float heightFraction = local.y / treeHeight;
     float time = u.cameraPosition.w;
     float sway = sin(time * 0.9f + tree.shape.z) * 0.12f * u.wind.z * heightFraction * heightFraction;
-    float3 p = tree.base.xyz + local * s + float3(u.wind.x, 0.0f, u.wind.y) * sway * s * 13.0f * 0.1f;
+    // Branch tips flutter a little on their own.
+    float flutter = sin(time * 2.7f + tree.shape.z * 3.0f + branch * 1.7f) * 0.04f * u.wind.z * radial;
+    float3 p = tree.base.xyz + local * s + float3(u.wind.x, 0.0f, u.wind.y) * (sway * 1.3f + flutter) * s;
 
     TreeOut out;
     out.position = u.viewProjection * float4(p, 1.0f);
@@ -363,6 +463,8 @@ vertex TreeOut tree_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     out.heightFraction = heightFraction;
     out.foliage = foliage;
     out.variation = tree.shape.y;
+    out.radial = radial;
+    out.branch = branch;
     return out;
 }
 
@@ -376,18 +478,154 @@ fragment float4 tree_fragment(TreeOut in [[stage_in]],
                               constant ShadowUniforms &shadows [[buffer(1)]]) {
     float3 n = normalize(in.normal);
     float3 albedo;
-    float occlusion;
+    float occlusion, translucency = 0.0f;
     if (in.foliage > 0.5f) {
-        // Needle clumps: break up the flat cone faces with small-scale noise.
-        float clumps = noise.sample(linearRepeat, in.worldPos * 0.45f).g;
-        float3 needles = mix(float3(0.12f, 0.19f, 0.09f), float3(0.19f, 0.26f, 0.12f), in.variation);
-        albedo = srgbToLinear(needles * (0.7f + 0.6f * clumps));
-        n = normalize(n + (float3(clumps, 0.5f, 1.0f - clumps) - 0.5f) * 0.6f);
-        occlusion = mix(0.45f, 1.0f, in.heightFraction) * (0.75f + 0.25f * clumps);
+        // Along each branch the needles are dense; between branches you see into the dark crown.
+        float ridge = 0.5f + 0.5f * cos(in.branch * 2.0f * M_PI_F);
+        float clumps = noise.sample(linearRepeat, in.worldPos * 0.8f).g * 0.6f
+                     + noise.sample(linearRepeat, in.worldPos * 2.3f).r * 0.4f;
+        float coarse = noise.sample(linearRepeat, in.worldPos * 0.21f).b;
+        // Per tree: from blue-green spruce to warmer yellow-green pine.
+        float3 old = mix(float3(0.10f, 0.18f, 0.14f), float3(0.17f, 0.24f, 0.10f), in.variation);
+        // Fresh growth at the branch tips is lighter and yellower.
+        float3 fresh = mix(float3(0.22f, 0.32f, 0.16f), float3(0.33f, 0.39f, 0.15f), in.variation);
+        float tips = smoothstep(0.6f, 1.0f, in.radial) * smoothstep(0.35f, 0.75f, clumps * 0.6f + ridge * 0.4f);
+        albedo = srgbToLinear(mix(old, fresh, tips * 0.7f) * (0.75f + 0.5f * coarse));
+
+        // Seen from below, a tier shows its shaded underside. The geometric normal (turned towards
+        // the camera) points down there.
+        float3 g = normalize(cross(dfdx(in.worldPos), dfdy(in.worldPos)));
+        float3 V = normalize(u.cameraPosition.xyz - in.worldPos);
+        if (dot(g, V) < 0.0f) g = -g;
+        float underside = smoothstep(0.05f, -0.35f, g.y);
+        n = normalize(mix(n, float3(n.x, -abs(n.y), n.z), underside));
+        n = normalize(n + (float3(clumps, 0.5f, 1.0f - clumps) - 0.5f) * 0.7f);
+
+        // Inside the crown and under the tiers above, little skylight gets in.
+        occlusion = mix(0.4f, 1.0f, pow(in.radial, 0.7f)) * mix(0.7f, 1.0f, in.heightFraction)
+                  * (0.7f + 0.3f * ridge) * (1.0f - 0.4f * underside);
+        translucency = mix(0.2f, 0.55f, in.radial);
     } else {
-        albedo = srgbToLinear(float3(0.27f, 0.20f, 0.14f));
+        // Bark: darker grooves running up the trunk.
+        float grooves = noise.sample(linearRepeat, in.worldPos * float3(3.0f, 0.4f, 3.0f)).r;
+        albedo = srgbToLinear(float3(0.29f, 0.21f, 0.15f) * (0.6f + 0.6f * grooves));
+        occlusion = 0.35f;
+    }
+    float3 c = shadeVegetation(in.worldPos, n, albedo, occlusion, translucency, in.foliage * 0.45f, 0.0f,
+                               in.foliage * mix(0.12f, 0.3f, in.radial),
+                               u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
+    return float4(c, 1.0f);
+}
+
+// ===========================================================================
+// Mesh trees (loaded from glTF by TreeMeshes.swift), drawn instead of the procedural conifer
+// when the models are found. Same instance data (Tree) and lighting as above.
+// ===========================================================================
+
+struct TreeVertex {
+    packed_float3 position;   // meters, base at the origin
+    packed_float3 normal;
+    float2 uv;
+};
+
+struct TreeMeshOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 normal;
+    float3 crown;          // from the middle of the crown to this vertex (m, unscaled)
+    float2 uv;
+    float heightFraction;
+    float variation;
+};
+
+constant float treeMeshHeight = 9.0f;   // about the models' height (m) before scaling
+constexpr sampler treeSampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
+
+// The texture's left part is a leaf card (cut out by alpha), the right strip is bark.
+static bool isLeaf(float2 uv) { return uv.x < 0.65f; }
+
+// Alpha for the cut-out test. Mipmaps average leaf edges with the transparent background, so
+// distant crowns would thin out and vanish; boosting alpha with the mip level keeps them full.
+static float leafAlpha(texture2d<float> tex, float2 uv, float a) {
+    float lod = tex.calculate_unclamped_lod(treeSampler, uv);
+    return a * (1.0f + max(lod, 0.0f) * 0.3f);
+}
+
+vertex TreeMeshOut tree_mesh_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                    constant VegetationUniforms &u [[buffer(0)]],
+                                    const device Tree *trees [[buffer(1)]],
+                                    const device TreeVertex *vertices [[buffer(2)]]) {
+    Tree tree = trees[iid];
+    TreeVertex v = vertices[vid];
+    float s = tree.base.w;
+    float3 local = float3(v.position), normal = float3(v.normal);
+    float3 crown = local - float3(0.0f, treeMeshHeight * 0.6f, 0.0f);
+
+    float rot = tree.shape.x;
+    float2x2 Rm = float2x2(float2(cos(rot), sin(rot)), float2(-sin(rot), cos(rot)));
+    local.xz = Rm * local.xz;
+    normal.xz = Rm * normal.xz;
+    crown.xz = Rm * crown.xz;
+
+    // Whole tree sways, more towards the top; leaves flutter a little on their own.
+    float heightFraction = saturate(local.y / treeMeshHeight);
+    float time = u.cameraPosition.w;
+    float sway = sin(time * 0.9f + tree.shape.z) * 0.12f * u.wind.z * heightFraction * heightFraction;
+    float leaf = isLeaf(v.uv) ? 1.0f : 0.0f;
+    float flutter = sin(time * 3.1f + tree.shape.z * 3.0f + dot(local, float3(1.7f, 1.1f, 1.3f))) * 0.05f * u.wind.z * leaf;
+    float3 p = tree.base.xyz + local * s + float3(u.wind.x, 0.0f, u.wind.y) * (sway * 1.3f + flutter) * s;
+
+    TreeMeshOut out;
+    out.position = u.viewProjection * float4(p, 1.0f);
+    out.worldPos = p;
+    out.normal = normal;
+    out.crown = crown;
+    out.uv = v.uv;
+    out.heightFraction = heightFraction;
+    out.variation = tree.shape.y;
+    return out;
+}
+
+fragment float4 tree_mesh_fragment(TreeMeshOut in [[stage_in]], bool front [[front_facing]],
+                                   constant VegetationUniforms &u [[buffer(0)]],
+                                   texture2d<float> cloudShadow [[texture(0)]],
+                                   texture2d<float> skyView [[texture(1)]],
+                                   texture2d<float> terrainLighting [[texture(2)]],
+                                   depth2d_array<float> shadowMap [[texture(4)]],
+                                   texture2d<float> treeTexture [[texture(5)]],
+                                   constant ShadowUniforms &shadows [[buffer(1)]]) {
+    float4 tex = treeTexture.sample(treeSampler, in.uv);
+    bool leaf = isLeaf(in.uv);
+    if (leaf && leafAlpha(treeTexture, in.uv, tex.a) < 0.5f) discard_fragment();
+
+    float3 n = normalize(in.normal);
+    if (!front) n = -n;   // leaf cards are two-sided
+    float3 albedo = srgbToLinear(tex.rgb);
+    float occlusion, translucency = 0.0f, wrap = 0.0f, leak = 0.0f;
+    if (leaf) {
+        // A crown is a rough ball of leaves: bend the flat cards' normals outwards from its middle,
+        // so it's lit as a volume instead of a scatter of random flat planes.
+        float3 out = normalize(in.crown + float3(0.0f, 0.5f, 0.0f));
+        n = normalize(n * 0.5f + out);
+        // Per tree: a little more blue-green or yellow-green.
+        albedo *= mix(float3(0.85f, 1.0f, 0.95f), float3(1.1f, 1.02f, 0.8f), in.variation);
+        // Deep inside the crown and low down, little skylight gets in.
+        float depth = saturate(length(in.crown) / 4.0f);
+        occlusion = mix(0.45f, 1.0f, depth) * mix(0.7f, 1.0f, in.heightFraction);
+        translucency = 0.5f;
+        wrap = 0.45f;
+        leak = mix(0.1f, 0.25f, depth);
+    } else {
         occlusion = 0.4f;
     }
-    float3 c = shadeVegetation(in.worldPos, n, albedo, occlusion, in.foliage * 0.25f, u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
+    float3 c = shadeVegetation(in.worldPos, n, albedo, occlusion, translucency, wrap, 0.0f, leak,
+                               u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
     return float4(c, 1.0f);
+}
+
+// Shadow map pass: only the cut-out test, so leaves cast leaf-shaped shadows.
+fragment void tree_mesh_shadow_fragment(TreeMeshOut in [[stage_in]],
+                                        texture2d<float> treeTexture [[texture(0)]]) {
+    if (isLeaf(in.uv) && leafAlpha(treeTexture, in.uv, treeTexture.sample(treeSampler, in.uv).a) < 0.5f)
+        discard_fragment();
 }

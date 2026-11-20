@@ -257,8 +257,14 @@ vertex TerrainOut terrain_vertex(uint vid [[vertex_id]],
 constexpr sampler materialSampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
 constexpr sampler macroSampler(filter::linear, address::repeat);
 
-// World size (m) of one repeat of each material: grass, rock, sand, dirt, snow.
-constant float materialScale[5] = { 4.0f, 7.0f, 3.0f, 3.5f, 6.0f };
+// Number of material layers: grass, rock, sand, dirt, snow, wet sand.
+#define MATERIAL_COUNT 6
+// World size (m) of one repeat of each material.
+constant float materialScale[MATERIAL_COUNT] = { 3.0f, 8.0f, 3.0f, 3.5f, 5.0f, 3.0f };
+// Pushes each material's roughness towards fully matte. The grass texture is a photographed lawn
+// and fairly shiny (~0.55), but here it's ground seen between grass blades, which should be dull:
+// at its own roughness it picks up a pale sky sheen at grazing angles.
+constant float roughnessBias[MATERIAL_COUNT] = { 0.6f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
 struct Material {
     float3 albedo;    // linear
@@ -272,9 +278,11 @@ static Material readMaterial(texture2d_array<float> albedoTex, texture2d_array<f
     float4 a = albedoTex.sample(materialSampler, uv, layer);
     float4 s = surfaceTex.sample(materialSampler, uv, layer);
     Material m;
-    m.albedo = srgbToLinear(a.rgb);
+    // Alpha holds the texture's ambient occlusion (1 for procedural layers). Only partly applied:
+    // the terrain already gets large-scale occlusion, and full AO would also darken direct sun.
+    m.albedo = srgbToLinear(a.rgb) * mix(1.0f, a.a, 0.7f);
     m.bump = s.xy * 2.0f - 1.0f;
-    m.roughness = s.z;
+    m.roughness = mix(s.z, 1.0f, roughnessBias[layer]);
     m.height = s.w;
     return m;
 }
@@ -391,22 +399,25 @@ fragment float4 terrain_fragment(TerrainOut in [[stage_in]],
     // (Patchy, so it doesn't follow the slope contours as bands.)
     float wDirt = smoothstep(0.10f, 0.20f, slope) * (1.0f - wRock) * 0.6f * smoothstep(0.65f, 0.85f, macro2)
                 + (1.0f - smoothstep(water - 5.0f, water - 0.5f, h));
-    float weights[5];
-    weights[2] = wSand;
+    // Sand right at the waterline is wet (darker, smoother texture), with a wavy edge.
+    float wWetSand = 1.0f - smoothstep(water + 0.2f, water + 1.6f, h + (macro - 0.5f) * 1.2f);
+    float weights[MATERIAL_COUNT];
+    weights[2] = wSand * (1.0f - wWetSand);
+    weights[5] = wSand * wWetSand;
     weights[4] = wSnow * (1.0f - wSand);
     weights[1] = wRock * (1.0f - weights[4]) * (1.0f - wSand * 0.7f);
     weights[3] = wDirt * (1.0f - weights[1]) * (1.0f - weights[4]);
-    weights[0] = max(1.0f - weights[1] - weights[2] - weights[3] - weights[4], 0.0f);
+    weights[0] = max(1.0f - weights[1] - wSand - weights[3] - weights[4], 0.0f);
 
     // --- Read the materials that are present ---
-    Material mats[5];
+    Material mats[MATERIAL_COUNT];
     float3 rockBump = float3(0.0f);
-    for (uint i = 0; i < 5; i++) {
+    for (uint i = 0; i < MATERIAL_COUNT; i++) {
         mats[i] = Material{ float3(0.0f), float2(0.0f), 1.0f, 0.0f };
         if (weights[i] < 0.01f) continue;
         if (deepBed) {   // flat stand-in colors, no texture reads
-            const float3 flat[5] = { float3(0.05f, 0.08f, 0.02f), float3(0.15f, 0.13f, 0.11f), float3(0.45f, 0.38f, 0.22f),
-                                     float3(0.09f, 0.065f, 0.04f), float3(0.8f, 0.85f, 0.92f) };
+            const float3 flat[MATERIAL_COUNT] = { float3(0.05f, 0.08f, 0.02f), float3(0.15f, 0.13f, 0.11f), float3(0.45f, 0.38f, 0.22f),
+                                     float3(0.09f, 0.065f, 0.04f), float3(0.8f, 0.85f, 0.92f), float3(0.2f, 0.17f, 0.12f) };
             mats[i] = Material{ flat[i], float2(0.0f), 0.9f, 0.5f };
             continue;
         }
@@ -422,10 +433,10 @@ fragment float4 terrain_fragment(TerrainOut in [[stage_in]],
     // --- Height-based blend: where two materials meet, the one whose surface is higher wins,
     // so grass fills the cracks between rocks instead of fading into them.
     float best = 0.0f;
-    for (uint i = 0; i < 5; i++) best = max(best, weights[i] + mats[i].height * weights[i] * 0.6f);
+    for (uint i = 0; i < MATERIAL_COUNT; i++) best = max(best, weights[i] + mats[i].height * weights[i] * 0.6f);
     float total = 0.0f;
-    float blendW[5];
-    for (uint i = 0; i < 5; i++) {
+    float blendW[MATERIAL_COUNT];
+    for (uint i = 0; i < MATERIAL_COUNT; i++) {
         blendW[i] = weights[i] > 0.01f ? max(weights[i] + mats[i].height * weights[i] * 0.6f - best + 0.25f, 0.0f) : 0.0f;
         total += blendW[i];
     }
@@ -433,7 +444,7 @@ fragment float4 terrain_fragment(TerrainOut in [[stage_in]],
     float roughness = 0.0f;
     float2 bump = float2(0.0f);
     float3 bump3 = float3(0.0f);
-    for (uint i = 0; i < 5; i++) {
+    for (uint i = 0; i < MATERIAL_COUNT; i++) {
         float w = blendW[i] / max(total, 1e-4f);
         albedo += mats[i].albedo * w;
         roughness += mats[i].roughness * w;
@@ -454,7 +465,9 @@ fragment float4 terrain_fragment(TerrainOut in [[stage_in]],
     albedo *= mix(0.55f, 1.0f, smoothstep(water - 5.0f, water - 0.5f, h));
     float shoreWet = 1.0f - smoothstep(water + 0.1f, water + 0.7f, h);
     // Rain soaks everything: darker, and smoother (shinier), except grass, which stays matte-ish.
-    float wet = max(wetness, shoreWet);
+    // (The wet sand texture is already dark and shiny, so the shoreline darkening skips it.)
+    float wetSandShare = blendW[5] / max(total, 1e-4f);
+    float wet = max(wetness, shoreWet * (1.0f - wetSandShare));
     albedo *= mix(1.0f, 0.55f, wet);
     roughness = mix(roughness, roughness * 0.35f, wet * (1.0f - 0.7f * blendW[0] / max(total, 1e-4f)));
 

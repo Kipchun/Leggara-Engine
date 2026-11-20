@@ -5,7 +5,9 @@ using namespace metal;
 // Procedural terrain materials, generated once at startup into two texture arrays:
 //   albedo  (rgba8): surface color as it looks on screen (sRGB)
 //   surface (rgba8): xy = bump direction (the slope of the height, as a normal), z = roughness, w = height
-// Layers: 0 grass, 1 rock, 2 sand, 3 pebbly dirt, 4 snow.
+// Layers: 0 grass, 1 rock, 2 sand, 3 pebbly dirt, 4 snow, 5 wet sand.
+// These are the fallbacks: TerrainTextures.swift overwrites the layers it has photographed
+// texture sets for (all but dirt), with ambient occlusion in albedo.a.
 // Everything is built from noise that repeats exactly across the texture, so it tiles seamlessly.
 // ===========================================================================
 
@@ -105,6 +107,13 @@ static float materialAt(uint layer, float2 uv, thread float3 &albedo, thread flo
         roughness = mix(0.88f, 0.6f, pebble);
         return h;
     }
+    case 5: {   // Wet sand: darker, smoother sand
+        float grain = pfbm(uv, 256, 1);
+        float h = grain * 0.5f + pfbm(uv, 12, 3) * 0.5f;
+        albedo = float3(0.46f, 0.40f, 0.30f) * (0.9f + 0.2f * grain);
+        roughness = 0.5f;
+        return h;
+    }
     default: {  // Snow: soft drifts with a little fine texture
         float drifts = pfbm(uv, 4, 5);
         float fine = pfbm(uv, 128, 2);
@@ -116,7 +125,7 @@ static float materialAt(uint layer, float2 uv, thread float3 &albedo, thread flo
     }
 }
 
-constant float bumpStrength[5] = { 3.0f, 5.0f, 1.2f, 3.0f, 1.5f };
+constant float bumpStrength[6] = { 3.0f, 5.0f, 1.2f, 3.0f, 1.5f, 0.8f };
 
 kernel void generate_material(texture2d_array<float, access::write> albedoOut [[texture(0)]],
                               texture2d_array<float, access::write> surfaceOut [[texture(1)]],
