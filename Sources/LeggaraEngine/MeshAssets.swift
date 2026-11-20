@@ -3,59 +3,83 @@ import ImageIO
 import Metal
 import simd
 
-/// Tree models from `resources/mesh/trees/tree` (glTF, "Tree low poly lowpoly" by 00amza, CC-BY-4.0),
-/// merged into one vertex and one index buffer. Each model is one entry in `parts`; the renderer
-/// draws every part as its own instanced draw over its share of the placed trees.
-struct TreeMeshSet {
-    /// Must match `TreeVertex` in Vegetation.metal: packed position, packed normal, uv (32 bytes).
+/// Models loaded from glTF files, merged into one vertex and one index buffer. Each file is one
+/// entry in `parts`; the renderer draws every part as its own instanced draw over its share of
+/// the placed instances.
+struct MeshSet {
+    /// Must match `MeshVertex` in Vegetation.metal: packed position, packed normal, uv (32 bytes).
     let vertices: MTLBuffer
     let indices: MTLBuffer   // uint32
-    let parts: [(indexCount: UInt32, indexStart: UInt32, baseVertex: Int32)]
-    /// Leaf card (left ~65% of the texture, alpha cut-out) and bark (right strip).
-    let texture: MTLTexture
+    let parts: [(indexCount: UInt32, indexStart: UInt32, baseVertex: Int32, texture: Int)]
+    /// Color textures (sRGB values, alpha = cut-out), shared between parts that use the same image.
+    let textures: [MTLTexture]
+
+    /// Indirect draw arguments for each part (index count, instance count 0, first index, base
+    /// vertex, base instance): the layout of an indexed draw, 5 words per part.
+    var drawArguments: [UInt32] {
+        parts.flatMap { [$0.indexCount, 0, $0.indexStart, UInt32(bitPattern: $0.baseVertex), 0] }
+    }
 }
 
-enum TreeMeshes {
-    static let files = ["tree_1.gltf", "tree_2.gltf"]
+enum MeshAssets {
+    /// Trees: "Tree low poly lowpoly" by 00amza (CC-BY-4.0), split into its two trees.
+    /// The texture is a leaf card (left two thirds) and a bark strip (right third).
+    static func loadTrees(device: MTLDevice, queue: MTLCommandQueue) -> MeshSet? {
+        load(folder: "resources/mesh/trees/tree", files: ["tree_1.gltf", "tree_2.gltf"], fillGrid: (3, 1),
+             what: "Tree meshes", fallback: "procedural trees", device: device, queue: queue)
+    }
+
+    /// Grass clumps: "grass" by Georgeous (Sketchfab Standard license), split into one file per clump.
+    /// The order is the type index used by `grass_mesh_generate` in Vegetation.metal.
+    static let grassFiles = ["grass_green_a", "grass_green_b", "grass_tall", "grass_dry", "grass_seeds",
+                             "flowers_yellow", "flowers_blue", "flowers_orange", "reeds"]
+
+    /// The clumps' texture is an atlas of 2 × 4 cells, one per clump.
+    static func loadGrass(device: MTLDevice, queue: MTLCommandQueue) -> MeshSet? {
+        load(folder: "resources/mesh/grass", files: grassFiles.map { $0 + ".gltf" }, fillGrid: (2, 4),
+             what: "Grass meshes", fallback: "procedural grass blades", device: device, queue: queue)
+    }
 
     /// Not bundled (SwiftPM only bundles files inside the target folder): the working directory
     /// first, then the project this source file belongs to.
-    static func directory() -> URL? {
-        let relative = "resources/mesh/trees/tree"
+    static func directory(_ relative: String, containing file: String) -> URL? {
         let projectRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let candidates = [URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(relative),
                           projectRoot.appendingPathComponent(relative)]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent(files[0]).path) }
+        return candidates.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent(file).path) }
     }
 
-    static func load(device: MTLDevice, queue: MTLCommandQueue) -> TreeMeshSet? {
-        guard let dir = directory() else {
-            print("Tree meshes not found, using procedural trees")
+    private static func load(folder: String, files: [String], fillGrid: (columns: Int, rows: Int), what: String, fallback: String,
+                             device: MTLDevice, queue: MTLCommandQueue) -> MeshSet? {
+        guard let dir = directory(folder, containing: files[0]) else {
+            print("\(what) not found, using \(fallback)")
             return nil
         }
         var vertices: [Float] = []
         var indices: [UInt32] = []
-        var parts: [(indexCount: UInt32, indexStart: UInt32, baseVertex: Int32)] = []
-        var textureURL: URL?
+        var parts: [(indexCount: UInt32, indexStart: UInt32, baseVertex: Int32, texture: Int)] = []
+        var textureURLs: [URL] = []
         for file in files {
-            guard let mesh = readGLTF(dir.appendingPathComponent(file)) else {
-                print("Could not read tree mesh \(file), using procedural trees")
+            guard let mesh = readGLTF(dir.appendingPathComponent(file)), let url = mesh.texture else {
+                print("Could not read \(file), using \(fallback)")
                 return nil
             }
-            parts.append((UInt32(mesh.indices.count), UInt32(indices.count), Int32(vertices.count / 8)))
+            if !textureURLs.contains(url) { textureURLs.append(url) }
+            parts.append((UInt32(mesh.indices.count), UInt32(indices.count), Int32(vertices.count / 8),
+                          textureURLs.firstIndex(of: url)!))
             vertices += mesh.vertices
             indices += mesh.indices
-            textureURL = textureURL ?? mesh.texture
         }
-        guard let textureURL, let texture = loadTexture(textureURL, device: device, queue: queue),
+        let textures = textureURLs.compactMap { loadTexture($0, fillGrid: fillGrid, device: device, queue: queue) }
+        guard textures.count == textureURLs.count,
               let vb = device.makeBuffer(bytes: vertices, length: vertices.count * 4, options: .storageModeShared),
               let ib = device.makeBuffer(bytes: indices, length: indices.count * 4, options: .storageModeShared) else {
-            print("Could not load the tree texture, using procedural trees")
+            print("Could not load the textures of \(folder), using \(fallback)")
             return nil
         }
-        print("Tree meshes loaded: \(files.count) models, \(indices.count / 3) triangles")
-        return TreeMeshSet(vertices: vb, indices: ib, parts: parts, texture: texture)
+        print("\(what) loaded: \(files.count) models, \(indices.count / 3) triangles")
+        return MeshSet(vertices: vb, indices: ib, parts: parts, textures: textures)
     }
 
     // MARK: - glTF
@@ -91,7 +115,7 @@ enum TreeMeshes {
               let posIndex = attrs["POSITION"], let normalIndex = attrs["NORMAL"], let uvIndex = attrs["TEXCOORD_0"],
               let indexAccessor = prim["indices"] as? Int else { return nil }
 
-        // Raw bytes of an accessor (tightly packed, little-endian, as Sketchfab exports them).
+        // Float data of an accessor (little-endian; strided or tightly packed).
         func floats(_ a: Int, _ width: Int) -> [Float]? {
             let acc = accessors[a]
             guard let count = acc["count"] as? Int, acc["componentType"] as? Int == 5126 else { return nil }
@@ -136,23 +160,25 @@ enum TreeMeshes {
             vertices += [p.x, p.y, p.z, n.x, n.y, n.z, uv[i * 2], uv[i * 2 + 1]]
         }
 
-        // Texture of the primitive's material.
+        // Color texture of the primitive's material.
         var texture: URL?
         if let mi = prim["material"] as? Int, let materials = g["materials"] as? [[String: Any]],
            let pbr = materials[mi]["pbrMetallicRoughness"] as? [String: Any],
            let ti = (pbr["baseColorTexture"] as? [String: Any])?["index"] as? Int,
            let textures = g["textures"] as? [[String: Any]], let si = textures[ti]["source"] as? Int,
            let images = g["images"] as? [[String: Any]], let uri = images[si]["uri"] as? String {
-            texture = url.deletingLastPathComponent().appendingPathComponent(uri)
+            texture = url.deletingLastPathComponent().appendingPathComponent(uri).standardizedFileURL
         }
         return (vertices, idx, texture)
     }
 
     // MARK: - Texture
 
-    /// RGBA8 (sRGB values) with mipmaps. Colors under the transparent parts of the leaf card are
-    /// replaced by the average leaf color, so mipmaps don't blend dark or white fringes into the leaves.
-    private static func loadTexture(_ url: URL, device: MTLDevice, queue: MTLCommandQueue) -> MTLTexture? {
+    /// RGBA8 (sRGB values) with mipmaps. Colors under the transparent parts are replaced by the
+    /// average color of the solid texels in the same cell of `fillGrid` (the texture's atlas
+    /// layout), so mipmaps don't blend dark, white or another cell's colors into the cut-out edges.
+    private static func loadTexture(_ url: URL, fillGrid: (columns: Int, rows: Int), device: MTLDevice,
+                                    queue: MTLCommandQueue) -> MTLTexture? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let img = CGImageSourceCreateImageAtIndex(source, 0, nil),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
@@ -165,18 +191,24 @@ enum TreeMeshes {
             return true
         }
         guard drawn else { return nil }
-        // Undo CoreGraphics' premultiplied alpha, and average the solid texels.
-        var sum = SIMD3<Double>(repeating: 0), solid = 0.0
+        // Undo CoreGraphics' premultiplied alpha, and average the solid texels of each cell.
+        func cell(_ i: Int) -> Int {
+            min((i % w) * fillGrid.columns / w, fillGrid.columns - 1) + min((i / w) * fillGrid.rows / h, fillGrid.rows - 1) * fillGrid.columns
+        }
+        let cells = fillGrid.columns * fillGrid.rows
+        var sums = [SIMD3<Double>](repeating: .zero, count: cells), counts = [Double](repeating: 0, count: cells)
         for i in 0..<(w * h) {
             let a = Int(px[i * 4 + 3])
             guard a > 0 else { continue }
             for c in 0..<3 { px[i * 4 + c] = UInt8(min(255, Int(px[i * 4 + c]) * 255 / a)) }
-            if a > 200 && (i % w) < w * 6 / 10 {
-                sum += SIMD3(Double(px[i * 4]), Double(px[i * 4 + 1]), Double(px[i * 4 + 2])); solid += 1
+            if a > 200 {
+                let k = cell(i)
+                sums[k] += SIMD3(Double(px[i * 4]), Double(px[i * 4 + 1]), Double(px[i * 4 + 2])); counts[k] += 1
             }
         }
-        let fill = solid > 0 ? sum / solid : SIMD3(60, 80, 40)
+        let fills = (0..<cells).map { counts[$0] > 0 ? sums[$0] / counts[$0] : SIMD3(60, 80, 40) }
         for i in 0..<(w * h) where px[i * 4 + 3] < 128 {
+            let fill = fills[cell(i)]
             px[i * 4] = UInt8(fill.x); px[i * 4 + 1] = UInt8(fill.y); px[i * 4 + 2] = UInt8(fill.z)
         }
 

@@ -75,6 +75,11 @@ enum VegetationConfig {
     static let windDirection = simd_normalize(SIMD2<Float>(0.92, 0.39))
     static let bladeVertices = 7      // triangle strip per blade
     static let treeVertices = 486     // triangle list per tree (trunk + 5 branch tiers)
+    /// Mesh grass (when the clump models are found): one clump candidate per cell (m) out to the
+    /// radius (m) around the camera, and slots per clump type.
+    static let grassClumpCell: Float = 1.4
+    static let grassClumpRadius: Float = 80
+    static let grassClumpCapacity = 8192
 }
 
 /// Must match `ShadowUniforms` (Terrain/Vegetation/Water.metal).
@@ -264,11 +269,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// (the GPU writes the instance count). Separate so shadows can use just the near layer.
     private let grassBlades: [MTLBuffer]
     private let grassArgs: [MTLBuffer]
+    /// Grass clump models (nil: procedural blades). With them, grassBlades/grassArgs hold a single
+    /// list: one block of `grassClumpCapacity` slots and one indexed draw per clump type.
+    private let grassMeshes: MeshSet?
     private let trees: MTLBuffer
     /// Indirect draw arguments, 5 words (20 bytes) per tree type; the GPU writes the instance counts.
     private let treeArgs: MTLBuffer
     /// Tree models from resources/mesh (nil: the procedural conifer is drawn instead).
-    private let treeMeshes: TreeMeshSet?
+    private let treeMeshes: MeshSet?
     /// Slots per tree type in `trees`: type k's instances start at k * treeCapacity.
     private let treeCapacity: Int
     /// Per frame, the trees inside each view (0: camera, 1-3: shadow cascades), so no pass draws
@@ -393,8 +401,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             // Water: full-screen pass that copies the scene and shades water where it's in front.
             waterPipeline = try pipeline(waterLibrary, "water_fullscreen_vertex", "water_fragment", color: hdr)
             let vegetationLibrary = try Renderer.makeLibrary(device: device, named: "Vegetation")
-            grassPipeline = try pipeline(vegetationLibrary, "grass_vertex", "grass_fragment", color: hdr, depth: depthPixelFormat)
-            let meshes = TreeMeshes.load(device: device, queue: queue)
+            let grassModels = MeshAssets.loadGrass(device: device, queue: queue)
+            grassMeshes = grassModels
+            if grassModels != nil {
+                grassPipeline = try pipeline(vegetationLibrary, "grass_mesh_vertex", "grass_mesh_fragment", color: hdr, depth: depthPixelFormat)
+            } else {
+                grassPipeline = try pipeline(vegetationLibrary, "grass_vertex", "grass_fragment", color: hdr, depth: depthPixelFormat)
+            }
+            let meshes = MeshAssets.loadTrees(device: device, queue: queue)
             treeMeshes = meshes
             if meshes != nil {
                 treePipeline = try pipeline(vegetationLibrary, "tree_mesh_vertex", "tree_mesh_fragment", color: hdr, depth: depthPixelFormat)
@@ -418,7 +432,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             } else {
                 treeShadowPipeline = try depthOnly("tree_vertex")
             }
-            grassShadowPipeline = try depthOnly("grass_vertex")
+            if grassModels != nil {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vegetationLibrary.makeFunction(name: "grass_mesh_vertex")
+                desc.fragmentFunction = vegetationLibrary.makeFunction(name: "grass_mesh_shadow_fragment")
+                desc.depthAttachmentPixelFormat = .depth32Float
+                grassShadowPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            } else {
+                grassShadowPipeline = try depthOnly("grass_vertex")
+            }
             // Ray-march pass: writes (light, transmittance) into a half-res float target.
             cloudPipeline = try pipeline(cloudLibrary, "fullscreen_vertex", "clouds_fragment", color: .rgba16Float)
             // Composite: scene * transmittance + cloud light.
@@ -458,21 +480,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             terrainLightingTextures = [lighting, lighting2]
             bakedLightDirection = initialLight
 
-            grassGeneratePipeline = try compute(vegetationLibrary, "grass_generate")
+            grassGeneratePipeline = try compute(vegetationLibrary, grassModels != nil ? "grass_mesh_generate" : "grass_generate")
             var grassArgsInit: [UInt32] = [UInt32(VegetationConfig.bladeVertices), 0, 0, 0]
             // Per type: index count, instance count, first index, base vertex, base instance (an
             // indexed draw). The procedural tree uses the first four words as a plain draw instead
             // (vertex count, instance count, first vertex, base instance), so its slots stay zero.
             var treeArgsInit: [UInt32]
             if let meshes {
-                treeArgsInit = meshes.parts.flatMap { [$0.indexCount, 0, $0.indexStart, UInt32(bitPattern: $0.baseVertex), 0] }
+                treeArgsInit = meshes.drawArguments
             } else {
                 treeArgsInit = [UInt32(VegetationConfig.treeVertices), 0, 0, 0, 0]
             }
             let treeTypes = treeArgsInit.count / 5
             treeCapacity = VegetationConfig.maxTrees / treeTypes
             var bladeBuffers: [MTLBuffer] = [], argBuffers: [MTLBuffer] = []
-            for _ in VegetationConfig.grassLayers {
+            if let grassModels {
+                let clumpArgs = grassModels.drawArguments
+                guard let b = device.makeBuffer(length: grassModels.parts.count * VegetationConfig.grassClumpCapacity * 32,
+                                                options: .storageModePrivate),
+                      let a = device.makeBuffer(bytes: clumpArgs, length: clumpArgs.count * 4, options: .storageModeShared) else { return nil }
+                bladeBuffers.append(b)
+                argBuffers.append(a)
+            }
+            for _ in VegetationConfig.grassLayers where grassModels == nil {
                 guard let b = device.makeBuffer(length: VegetationConfig.maxBlades * 32, options: .storageModePrivate),
                       let a = device.makeBuffer(bytes: &grassArgsInit, length: 16, options: .storageModeShared) else { return nil }
                 bladeBuffers.append(b)
@@ -677,11 +707,24 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
         enc.setVertexBuffer(meshes.vertices, offset: 0, index: 2)
-        enc.setFragmentTexture(meshes.texture, index: view == 0 ? 5 : 0)
+        enc.setFragmentTexture(meshes.textures[0], index: view == 0 ? 5 : 0)
         for t in 0..<types {
             enc.setVertexBuffer(culledTrees, offset: (firstSlot + t) * treeCapacity * 32, index: 1)
             enc.drawIndexedPrimitives(type: .triangle, indexType: .uint32, indexBuffer: meshes.indices, indexBufferOffset: 0,
                                       indirectBuffer: culledTreeArgs, indirectBufferOffset: (firstSlot + t) * 20)
+        }
+    }
+
+    /// Draws the grass clumps placed this frame: an indexed instanced draw per clump type.
+    /// The pipeline and uniforms are already set; `textureIndex` is where the fragment stage reads the cards.
+    private func drawGrassClumps(_ enc: MTLRenderCommandEncoder, textureIndex: Int) {
+        guard let meshes = grassMeshes else { return }
+        enc.setVertexBuffer(meshes.vertices, offset: 0, index: 2)
+        for (t, part) in meshes.parts.enumerated() {
+            enc.setFragmentTexture(meshes.textures[part.texture], index: textureIndex)
+            enc.setVertexBuffer(grassBlades[0], offset: t * VegetationConfig.grassClumpCapacity * 32, index: 1)
+            enc.drawIndexedPrimitives(type: .triangle, indexType: .uint32, indexBuffer: meshes.indices, indexBufferOffset: 0,
+                                      indirectBuffer: grassArgs[0], indirectBufferOffset: t * 20)
         }
     }
 
@@ -1129,7 +1172,11 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // Grass blade count starts at zero every frame; the placement pass counts them up.
         guard let blit = commandBuffer.makeBlitCommandEncoder() else { return }
-        for args in grassArgs { blit.fill(buffer: args, range: 4..<8, value: 0) }
+        if let grassMeshes {
+            for t in grassMeshes.parts.indices { blit.fill(buffer: grassArgs[0], range: (t * 20 + 4)..<(t * 20 + 8), value: 0) }
+        } else {
+            for args in grassArgs { blit.fill(buffer: args, range: 4..<8, value: 0) }
+        }
         blit.endEncoding()
 
         // 0. Sky view table (sky radiance in every direction), cloud shadow map, grass placement,
@@ -1154,7 +1201,19 @@ final class Renderer: NSObject, MTKViewDelegate {
             computeEncoder.setBytes(&maxBlades, length: 4, index: 4)
             computeEncoder.setTexture(heightMap, index: 0)
             computeEncoder.setTexture(cloudNoise, index: 1)
-            for (li, layer) in VegetationConfig.grassLayers.enumerated() {
+            if grassMeshes != nil {
+                var capacity = UInt32(VegetationConfig.grassClumpCapacity)
+                computeEncoder.setBytes(&capacity, length: 4, index: 4)
+                computeEncoder.setBuffer(grassBlades[0], offset: 0, index: 2)
+                computeEncoder.setBuffer(grassArgs[0], offset: 0, index: 3)
+                let cellSize = VegetationConfig.grassClumpCell, radius = VegetationConfig.grassClumpRadius
+                let cells = Int(ceil(2 * radius / cellSize))
+                var params = SIMD4<Float>(cellSize, Float(cells), 0, radius)
+                computeEncoder.setBytes(&params, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                computeEncoder.dispatchThreads(MTLSize(width: cells, height: cells, depth: 1),
+                                               threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            }
+            for (li, layer) in VegetationConfig.grassLayers.enumerated() where grassMeshes == nil {
                 computeEncoder.setBuffer(grassBlades[li], offset: 0, index: 2)
                 computeEncoder.setBuffer(grassArgs[li], offset: 0, index: 3)
                 let cells = Int(ceil(2 * layer.outer / layer.cell))
@@ -1217,10 +1276,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             if i == 0 && !underwater {
                 // Only the near grass layer: blade shadows can't be seen further away.
                 enc.setRenderPipelineState(grassShadowPipeline)
-                enc.setVertexBuffer(grassBlades[0], offset: 0, index: 1)
-                enc.setVertexBytes(&maxBlades, length: 4, index: 2)
                 enc.setVertexTexture(cloudNoise, index: 0)
-                enc.drawPrimitives(type: .triangleStrip, indirectBuffer: grassArgs[0], indirectBufferOffset: 0)
+                if grassMeshes != nil {
+                    drawGrassClumps(enc, textureIndex: 0)
+                } else {
+                    enc.setVertexBuffer(grassBlades[0], offset: 0, index: 1)
+                    enc.setVertexBytes(&maxBlades, length: 4, index: 2)
+                    enc.drawPrimitives(type: .triangleStrip, indirectBuffer: grassArgs[0], indirectBufferOffset: 0)
+                }
             }
             enc.endEncoding()
         }
@@ -1284,7 +1347,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             sceneEncoder.setRenderPipelineState(grassPipeline)
             sceneEncoder.setVertexBytes(&maxBlades, length: 4, index: 2)
             sceneEncoder.setVertexTexture(cloudNoise, index: 0)
-            for li in grassBlades.indices {
+            if grassMeshes != nil { drawGrassClumps(sceneEncoder, textureIndex: 5) }
+            for li in grassBlades.indices where grassMeshes == nil {
                 sceneEncoder.setVertexBuffer(grassBlades[li], offset: 0, index: 1)
                 sceneEncoder.drawPrimitives(type: .triangleStrip, indirectBuffer: grassArgs[li], indirectBufferOffset: 0)
             }

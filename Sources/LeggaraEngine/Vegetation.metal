@@ -322,10 +322,23 @@ kernel void trees_generate(constant VegetationUniforms &u [[buffer(0)]],
     trees[index].shape = float4(r2.x * 6.28f, r2.y, r2.z * 6.28f, 0.0f);
 }
 
+// Whether a sphere is at least partly inside a view: tested against the six planes of its
+// view-projection matrix (works for perspective and orthographic projections alike).
+static bool sphereInView(float3 center, float radius, float4x4 m) {
+    float4 r0 = float4(m[0][0], m[1][0], m[2][0], m[3][0]);
+    float4 r1 = float4(m[0][1], m[1][1], m[2][1], m[3][1]);
+    float4 r2 = float4(m[0][2], m[1][2], m[2][2], m[3][2]);
+    float4 r3 = float4(m[0][3], m[1][3], m[2][3], m[3][3]);
+    float4 planes[6] = { r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2 };   // Metal depth is 0...1
+    for (uint k = 0; k < 6; k++) {
+        if (dot(planes[k].xyz, center) + planes[k].w < -radius * length(planes[k].xyz)) return false;
+    }
+    return true;
+}
+
 // Per frame: copies the trees inside each view into that view's list (culledTrees), counting them in
 // its draw arguments. Views: camera, then the shadow cascades. A tree is kept if its bounding sphere
-// is inside all six planes of the view (taken from the view-projection matrix; works for the
-// camera's perspective and the cascades' orthographic projections alike).
+// is inside the view.
 // info: x slots per type, y tree types, z views, w 1 = mesh trees (else the procedural conifer).
 kernel void trees_cull(const device Tree *trees [[buffer(0)]],
                        device Tree *culled [[buffer(1)]],
@@ -343,18 +356,7 @@ kernel void trees_cull(const device Tree *trees [[buffer(0)]],
     float3 center = tree.base.xyz + float3(0.0f, (info.w == 1u ? 4.5f : 6.75f) * s, 0.0f);
     float radius = (info.w == 1u ? 5.8f : 7.6f) * s;
     for (uint v = 0; v < info.z; v++) {
-        float4x4 m = views[v];
-        float4 r0 = float4(m[0][0], m[1][0], m[2][0], m[3][0]);
-        float4 r1 = float4(m[0][1], m[1][1], m[2][1], m[3][1]);
-        float4 r2 = float4(m[0][2], m[1][2], m[2][2], m[3][2]);
-        float4 r3 = float4(m[0][3], m[1][3], m[2][3], m[3][3]);
-        float4 planes[6] = { r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2 };   // Metal depth is 0...1
-        bool inside = true;
-        for (uint k = 0; k < 6 && inside; k++) {
-            float4 pl = planes[k];
-            inside = dot(pl.xyz, center) + pl.w >= -radius * length(pl.xyz);
-        }
-        if (!inside) continue;
+        if (!sphereInView(center, radius, views[v])) continue;
         uint list = v * types + type;
         uint index = atomic_fetch_add_explicit(&args[list * 5u + 1u], 1u, memory_order_relaxed);
         culled[list * capacity + index] = tree;
@@ -518,11 +520,12 @@ fragment float4 tree_fragment(TreeOut in [[stage_in]],
 }
 
 // ===========================================================================
-// Mesh trees (loaded from glTF by TreeMeshes.swift), drawn instead of the procedural conifer
+// Mesh trees (loaded from glTF by MeshAssets.swift), drawn instead of the procedural conifer
 // when the models are found. Same instance data (Tree) and lighting as above.
 // ===========================================================================
 
-struct TreeVertex {
+// Vertex of the glTF models (trees and grass clumps), as MeshAssets.swift packs them.
+struct MeshVertex {
     packed_float3 position;   // meters, base at the origin
     packed_float3 normal;
     float2 uv;
@@ -554,9 +557,9 @@ static float leafAlpha(texture2d<float> tex, float2 uv, float a) {
 vertex TreeMeshOut tree_mesh_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                                     constant VegetationUniforms &u [[buffer(0)]],
                                     const device Tree *trees [[buffer(1)]],
-                                    const device TreeVertex *vertices [[buffer(2)]]) {
+                                    const device MeshVertex *vertices [[buffer(2)]]) {
     Tree tree = trees[iid];
-    TreeVertex v = vertices[vid];
+    MeshVertex v = vertices[vid];
     float s = tree.base.w;
     float3 local = float3(v.position), normal = float3(v.normal);
     float3 crown = local - float3(0.0f, treeMeshHeight * 0.6f, 0.0f);
@@ -628,4 +631,172 @@ fragment void tree_mesh_shadow_fragment(TreeMeshOut in [[stage_in]],
                                         texture2d<float> treeTexture [[texture(0)]]) {
     if (isLeaf(in.uv) && leafAlpha(treeTexture, in.uv, treeTexture.sample(treeSampler, in.uv).a) < 0.5f)
         discard_fragment();
+}
+
+// ===========================================================================
+// Mesh grass (clumps of alpha-cut cards loaded by MeshAssets.swift), placed around the camera every
+// frame instead of the procedural blades when the models are found. Instances use GrassBlade:
+// base = (root, scale), shape = (rotation, type, color variation, sway phase).
+// ===========================================================================
+
+// Clump types, in the order of MeshAssets.grassFiles.
+constant uint grassGreenA = 0, grassGreenB = 1, grassTall = 2, grassDry = 3, grassSeeds = 4,
+              flowersYellow = 5, flowersBlue = 6, flowersOrange = 7, grassReeds = 8;
+constant uint grassClumpTypes = 9;
+
+// `layer`: x cell size, y cells per side, z inner radius (unused), w outer radius.
+// Each type has its own block of `capacity` slots and its own indexed draw arguments (5 words).
+kernel void grass_mesh_generate(constant VegetationUniforms &u [[buffer(0)]],
+                                constant float4 &layer [[buffer(1)]],
+                                device GrassBlade *clumps [[buffer(2)]],
+                                device atomic_uint *args [[buffer(3)]],
+                                constant uint &capacity [[buffer(4)]],
+                                texture2d<float, access::read> heightMap [[texture(0)]],
+                                texture3d<float> noise [[texture(1)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint n = uint(layer.y);
+    if (gid.x >= n || gid.y >= n) return;
+    float cellSize = layer.x;
+    float3 cam = u.cameraPosition.xyz;
+    int2 wc = int2(floor(cam.xz / cellSize)) + int2(gid) - int2(n / 2);
+    float4 r = hash4(wc, 4242u);
+    float4 r2 = hash4(wc, 77u);
+    float2 xz = (float2(wc) + r.xy) * cellSize;
+    float d = distance(xz, cam.xz);
+    float halfSize = u.terrain.x, cell = u.terrain.y;
+    if (d > layer.w || any(abs(xz) > halfSize - 3.0f)) return;
+
+    float h = groundHeight(xz, halfSize, cell, heightMap);
+    float slope = 1.0f - groundNormal(xz, halfSize, cell, heightMap).y;
+    float water = u.sunDirection.w;
+
+    // Reeds: in patches along the waterline, from just under the water to the top of the beach.
+    float reedPatch = noise.sample(linearRepeat, float3(xz / 22.0f, 0.43f)).g;
+    float reeds = smoothstep(water - 0.6f, water - 0.2f, h) * (1.0f - smoothstep(water + 1.5f, water + 2.5f, h))
+                * (1.0f - smoothstep(0.12f, 0.22f, slope)) * smoothstep(0.55f, 0.7f, reedPatch);
+    // Grass: the same rules as the grass material and the blades (not on rock, snow or the beach),
+    // with thicker and thinner patches.
+    float density = (1.0f - smoothstep(0.16f, 0.30f, slope)) * (1.0f - smoothstep(125.0f, 150.0f, h))
+                  * smoothstep(water + 3.5f, water + 6.0f, h);
+    float patches = noise.sample(linearRepeat, float3(xz / 40.0f, 0.27f)).r;
+    density *= 0.45f + 0.55f * smoothstep(0.6f, 0.85f, patches);
+
+    uint type;
+    if (r.z < reeds * 0.8f) {
+        type = grassReeds;
+    } else if (r.z < density) {
+        // Color variation as for the blades: mostly per patch, a little per clump.
+        float tint = noise.sample(linearRepeat, float3(xz / 14.0f, 0.61f)).g;
+        float variation = saturate(mix(r2.y, smoothstep(0.3f, 0.8f, tint), 0.6f));
+        // Wildflowers in meadow patches (each patch mostly one kind), dry grass in the dry patches.
+        float flowerPatch = noise.sample(linearRepeat, float3(xz / 35.0f, 0.13f)).b;
+        float flowerKind = noise.sample(linearRepeat, float3(xz / 70.0f, 0.89f)).r;
+        if (r2.w < smoothstep(0.6f, 0.8f, flowerPatch) * 0.6f && h < 110.0f) {
+            type = flowerKind < 0.45f ? flowersYellow : (flowerKind < 0.6f ? flowersBlue : flowersOrange);
+        } else if (variation > 0.72f) {
+            type = r2.w < 0.6f ? grassDry : grassSeeds;
+        } else {
+            type = r2.w < 0.45f ? grassGreenA : (r2.w < 0.85f ? grassGreenB : grassTall);
+        }
+    } else {
+        return;
+    }
+
+    // Clumps shrink to nothing at the outer edge, so the grass fades into the ground texture.
+    float fade = 1.0f - smoothstep(layer.w * 0.65f, layer.w, d);
+    float scale = mix(0.6f, 1.05f, r.w) * (type == grassReeds ? 1.0f : 0.7f + 0.3f * density) * fade;
+    if (scale < 0.05f) return;
+    float3 root = float3(xz.x, h - 0.05f, xz.y);
+    // Clumps are up to ~5 m across and 2 m tall.
+    if (!sphereInView(root + float3(0.0f, 0.6f, 0.0f) * scale, 2.8f * scale, u.viewProjection)) return;
+
+    uint index = atomic_fetch_add_explicit(&args[type * 5u + 1u], 1u, memory_order_relaxed);
+    if (index >= capacity) return;
+    float tint = noise.sample(linearRepeat, float3(xz / 14.0f, 0.61f)).g;
+    clumps[type * capacity + index].base = float4(root, scale);
+    clumps[type * capacity + index].shape = float4(r2.x * 2.0f * M_PI_F, float(type),
+                                                   saturate(mix(r2.y, smoothstep(0.3f, 0.8f, tint), 0.6f)), r2.z * 6.28f);
+}
+
+struct GrassMeshOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 normal;
+    float2 uv;
+    float t;              // 0 at the ground, 1 at about the top of the clump
+    float variation;
+};
+
+constexpr sampler grassCardSampler(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
+
+// Cut-out alpha, boosted a little with the mip level so stems don't vanish too soon. Only a
+// little: the cards are mostly empty space between thin stems, so in small mips almost every
+// texel is partly covered, and a strong boost turns whole cards into solid blobs.
+static float cardAlpha(texture2d<float> tex, float2 uv, float a) {
+    float lod = tex.calculate_unclamped_lod(grassCardSampler, uv);
+    return a * (1.0f + clamp(lod, 0.0f, 3.0f) * 0.12f);
+}
+
+vertex GrassMeshOut grass_mesh_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                      constant VegetationUniforms &u [[buffer(0)]],
+                                      const device GrassBlade *clumps [[buffer(1)]],
+                                      const device MeshVertex *vertices [[buffer(2)]],
+                                      texture3d<float> noise [[texture(0)]]) {
+    GrassBlade c = clumps[iid];
+    MeshVertex v = vertices[vid];
+    float s = c.base.w;
+    float3 local = float3(v.position), normal = float3(v.normal);
+    float rot = c.shape.x;
+    float2x2 Rm = float2x2(float2(cos(rot), sin(rot)), float2(-sin(rot), cos(rot)));
+    local.xz = Rm * local.xz;
+    normal.xz = Rm * normal.xz;
+    float t = saturate(local.y / 1.0f);
+
+    // Wind as for the blades: gusts rolling across the field, plus each clump's own slow sway.
+    // The bend grows with height, so the roots stay put.
+    float time = u.cameraPosition.w;
+    float2 windDir = u.wind.xy;
+    float3 root = c.base.xyz;
+    float gust = noise.sample(linearRepeat, float3((root.xz - windDir * time * 4.0f) / 25.0f, 0.5f), level(0)).r;
+    float sway = 0.5f + 0.5f * sin(time * 1.8f + c.shape.w + dot(root.xz + local.xz, windDir) * 0.35f);
+    float bend = (0.1f + (sway * 0.3f + saturate((gust - 0.6f) * 3.0f)) * u.wind.z) * t * t;
+    float3 p = root + local * s;
+    p += float3(windDir.x, 0.0f, windDir.y) * bend * local.y * s * 0.6f;
+    p.y -= bend * bend * local.y * s * 0.15f;
+
+    GrassMeshOut out;
+    out.position = u.viewProjection * float4(p, 1.0f);
+    out.worldPos = p;
+    // Cards are flat: lean their normals upwards so a clump is lit like a soft tuft, not a set of
+    // planes that flip between bright and dark as they turn.
+    out.normal = normalize(normal + float3(0.0f, 1.2f, 0.0f));
+    out.uv = v.uv;
+    out.t = t;
+    out.variation = c.shape.z;
+    return out;
+}
+
+fragment float4 grass_mesh_fragment(GrassMeshOut in [[stage_in]], bool front [[front_facing]],
+                                    constant VegetationUniforms &u [[buffer(0)]],
+                                    texture2d<float> cloudShadow [[texture(0)]],
+                                    texture2d<float> skyView [[texture(1)]],
+                                    texture2d<float> terrainLighting [[texture(2)]],
+                                    depth2d_array<float> shadowMap [[texture(4)]],
+                                    texture2d<float> cards [[texture(5)]],
+                                    constant ShadowUniforms &shadows [[buffer(1)]]) {
+    float4 tex = cards.sample(grassCardSampler, in.uv);
+    if (cardAlpha(cards, in.uv, tex.a) < 0.4f) discard_fragment();
+    // Back faces: turn the normal towards the viewer sideways only (as for the blades).
+    float3 n = normalize(in.normal);
+    if (!front) n.xz = -n.xz;
+    // Per patch: a touch lusher or drier.
+    float3 albedo = srgbToLinear(tex.rgb) * mix(float3(0.9f, 1.02f, 0.9f), float3(1.08f, 1.0f, 0.82f), in.variation);
+    float occlusion = mix(0.35f, 1.0f, saturate(in.t * 1.5f));   // the base of a clump is shaded by itself
+    float3 c = shadeVegetation(in.worldPos, n, albedo, occlusion, 0.4f, 0.0f, 0.05f, 0.0f,
+                               u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
+    return float4(c, 1.0f);
+}
+
+fragment void grass_mesh_shadow_fragment(GrassMeshOut in [[stage_in]], texture2d<float> cards [[texture(0)]]) {
+    if (cardAlpha(cards, in.uv, cards.sample(grassCardSampler, in.uv).a) < 0.4f) discard_fragment();
 }

@@ -65,7 +65,7 @@ resolution (60–85%) absorbs overruns.
 | `Post.metal` | TAA, auto-exposure, bloom, color grading, tone mapping |
 | `Weather.swift` / `TimeOfDay.swift` | weather curves, lightning sim / sun, moon, clock |
 | `TerrainTextures.swift` | loads the photographed terrain textures from `resources/textures/landscape` (procedural fallback) |
-| `TreeMeshes.swift` | loads the glTF tree models from `resources/mesh/trees/tree` (procedural conifer fallback) |
+| `MeshAssets.swift` | loads the glTF tree models (`resources/mesh/trees/tree`) and grass clumps (`resources/mesh/grass`); procedural trees/blades are the fallback |
 
 ## Conventions
 
