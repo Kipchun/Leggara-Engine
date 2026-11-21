@@ -11,6 +11,7 @@
 #include <Metal/Metal.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <fstream>
@@ -40,6 +41,8 @@ MTL::PixelFormat toMetal(PixelFormat f) {
         case PixelFormat::RG11B10Float: return MTL::PixelFormatRG11B10Float;
         case PixelFormat::R16Float: return MTL::PixelFormatR16Float;
         case PixelFormat::R32Float: return MTL::PixelFormatR32Float;
+        case PixelFormat::RG16Float: return MTL::PixelFormatRG16Float;
+        case PixelFormat::RG32Float: return MTL::PixelFormatRG32Float;
         case PixelFormat::Depth32Float: return MTL::PixelFormatDepth32Float;
     }
     return MTL::PixelFormatInvalid;
@@ -75,6 +78,10 @@ MTL::LoadAction toMetal(LoadAction a) {
         case LoadAction::Clear: return MTL::LoadActionClear;
     }
     return MTL::LoadActionDontCare;
+}
+
+MTL::PrimitiveType toMetal(Primitive p) {
+    return p == Primitive::TriangleStrip ? MTL::PrimitiveTypeTriangleStrip : MTL::PrimitiveTypeTriangle;
 }
 
 MTL::StoreAction toMetal(StoreAction a) {
@@ -271,9 +278,23 @@ public:
         if (stage == Stage::Vertex) encoder_->setVertexBytes(data, size, slot);
         else encoder_->setFragmentBytes(data, size, slot);
     }
-    void draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex) override {
-        encoder_->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(firstVertex), NS::UInteger(vertexCount),
+    void setDepthBias(float bias, float slopeScale, float clamp) override {
+        encoder_->setDepthBias(bias, slopeScale, clamp);
+    }
+    void draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, Primitive primitive) override {
+        encoder_->drawPrimitives(toMetal(primitive), NS::UInteger(firstVertex), NS::UInteger(vertexCount),
                                  NS::UInteger(instanceCount));
+    }
+    void drawIndexed(const Buffer& indices, uint32_t indexCount, uint32_t instanceCount) override {
+        encoder_->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(indexCount), MTL::IndexTypeUInt32,
+                                        metal(&indices), 0, NS::UInteger(instanceCount));
+    }
+    void drawIndirect(const Buffer& arguments, size_t offset, Primitive primitive) override {
+        encoder_->drawPrimitives(toMetal(primitive), metal(&arguments), offset);
+    }
+    void drawIndexedIndirect(const Buffer& indices, const Buffer& arguments, size_t offset) override {
+        encoder_->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, MTL::IndexTypeUInt32, metal(&indices), 0,
+                                        metal(&arguments), offset);
     }
     void end() override {
         if (!ended_) encoder_->endEncoding();
@@ -283,6 +304,37 @@ public:
 
 private:
     MTL::RenderCommandEncoder* encoder_;
+    bool ended_ = false;
+};
+
+class MetalCopyEncoder final : public CopyEncoder {
+public:
+    explicit MetalCopyEncoder(MTL::BlitCommandEncoder* encoder) : encoder_(encoder) { encoder_->retain(); }
+    ~MetalCopyEncoder() override {
+        end();
+        encoder_->release();
+    }
+    void fill(Buffer& buffer, size_t offset, size_t size, uint8_t value) override {
+        encoder_->fillBuffer(metal(&buffer), NS::Range(offset, size), value);
+    }
+    void copy(const Buffer& source, size_t sourceOffset, Buffer& destination, size_t destinationOffset,
+              size_t size) override {
+        encoder_->copyFromBuffer(metal(&source), sourceOffset, metal(&destination), destinationOffset, size);
+    }
+    void copy(const Buffer& source, size_t sourceOffset, size_t bytesPerRow, Texture& destination, uint32_t slice,
+              uint32_t level) override {
+        uint32_t w = std::max(destination.width() >> level, 1u), h = std::max(destination.height() >> level, 1u);
+        encoder_->copyFromBuffer(metal(&source), sourceOffset, bytesPerRow, bytesPerRow * h, MTL::Size(w, h, 1),
+                                 metal(&destination), slice, level, MTL::Origin(0, 0, 0));
+    }
+    void generateMipmaps(Texture& texture) override { encoder_->generateMipmaps(metal(&texture)); }
+    void end() override {
+        if (!ended_) encoder_->endEncoding();
+        ended_ = true;
+    }
+
+private:
+    MTL::BlitCommandEncoder* encoder_;
     bool ended_ = false;
 };
 
@@ -326,6 +378,7 @@ public:
             a->setLoadAction(toMetal(c.load));
             a->setStoreAction(toMetal(c.store));
             a->setClearColor(MTL::ClearColor(c.clear[0], c.clear[1], c.clear[2], c.clear[3]));
+            a->setSlice(c.slice);
         }
         if (pass.depth.texture) {
             MTL::RenderPassDepthAttachmentDescriptor* a = d->depthAttachment();
@@ -333,8 +386,13 @@ public:
             a->setLoadAction(toMetal(pass.depth.load));
             a->setStoreAction(toMetal(pass.depth.store));
             a->setClearDepth(pass.depth.clear);
+            a->setSlice(pass.depth.slice);
         }
         return std::make_unique<MetalRenderEncoder>(buffer_->renderCommandEncoder(d), samplers_);
+    }
+
+    std::unique_ptr<CopyEncoder> copyEncoder() override {
+        return std::make_unique<MetalCopyEncoder>(buffer_->blitCommandEncoder());
     }
 
     void present(Drawable& drawable) override {
@@ -467,8 +525,22 @@ public:
     }
 
     std::unique_ptr<Texture> texture(const TextureDesc& desc) override {
-        MTL::TextureDescriptor* d = MTL::TextureDescriptor::texture2DDescriptor(
-            toMetal(desc.format), desc.width, desc.height, false);
+        MTL::TextureDescriptor* d = MTL::TextureDescriptor::alloc()->init();
+        d->setPixelFormat(toMetal(desc.format));
+        d->setWidth(desc.width);
+        d->setHeight(desc.height);
+        d->setMipmapLevelCount(desc.mipLevels);
+        switch (desc.type) {
+            case TextureType::Tex2D: d->setTextureType(MTL::TextureType2D); break;
+            case TextureType::Tex2DArray:
+                d->setTextureType(MTL::TextureType2DArray);
+                d->setArrayLength(desc.depth);
+                break;
+            case TextureType::Tex3D:
+                d->setTextureType(MTL::TextureType3D);
+                d->setDepth(desc.depth);
+                break;
+        }
         MTL::TextureUsage usage = 0;
         if (desc.usage & Sampled) usage |= MTL::TextureUsageShaderRead;
         if (desc.usage & Storage) usage |= MTL::TextureUsageShaderWrite;
@@ -476,6 +548,7 @@ public:
         d->setUsage(usage);
         d->setStorageMode(desc.memory == Memory::Shared ? MTL::StorageModeShared : MTL::StorageModePrivate);
         MTL::Texture* t = device_->newTexture(d);
+        d->release();
         if (!t) throw std::runtime_error("Texture creation failed");
         if (desc.label) t->setLabel(nsString(desc.label));
         return std::make_unique<MetalTexture>(desc, t);
@@ -523,7 +596,9 @@ uint32_t bytesPerPixel(PixelFormat format) {
         case PixelFormat::RGBA8Unorm:
         case PixelFormat::RG11B10Float:
         case PixelFormat::R32Float:
+        case PixelFormat::RG16Float:
         case PixelFormat::Depth32Float: return 4;
+        case PixelFormat::RG32Float: return 8;
         case PixelFormat::RGBA16Float: return 8;
         case PixelFormat::R16Float: return 2;
         case PixelFormat::Invalid: return 0;

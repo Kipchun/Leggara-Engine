@@ -26,19 +26,25 @@ build/LeggaraEngine --snapshot out.png 1280x800 --weather 0.3 --time 15   # same
 ```
 
 - Sources in `cpp/`: `sim` (camera, time of day, weather, atmosphere, `Math.h`), `gpu/Gpu.h` (the thin
-  GPU layer) with `gpu/metal` (the only place Metal types may appear), `renderer` (`Renderer`, the
-  shared uniform structs in `Uniforms.h`), `app` (SDL3 window, ImGui panel, input, snapshot mode).
-- So far it draws the sky only (plus auto-exposure and tone mapping); the remaining passes of
-  `Renderer.swift` come in phase 3. It loads the same generated `Sources/LeggaraEngine/*.metal`
-  at startup (`LEGGARA_SHADER_DIR` overrides the folder) and honours the same env vars.
+  GPU layer) with `gpu/metal` (the only place Metal types may appear), `assets` (terrain textures,
+  glTF models), `renderer` (`Renderer`, the shared uniform structs in `Uniforms.h`), `app` (SDL3
+  window, ImGui panel, input, snapshot mode).
+- It renders the whole scene, matching the Swift app (see "Phase 3 results" in `PORT_PLAN.md`), and
+  `cpp/assets` loads the terrain textures and glTF models (stb_image, cgltf) from `resources/`
+  (working directory first, then the project folder). It loads the same generated
+  `Sources/LeggaraEngine/*.metal` at startup (`LEGGARA_SHADER_DIR` overrides the folder) and
+  honours the same env vars.
 - Dependencies live in git-ignored folders: CMake 4.4.5 in `.tools/`; in `third_party/`: SDL3 3.4.20
-  (source, built static), Dear ImGui 1.93.0, metal-cpp 26.4 and `stb/stb_image_write.h` (nothings/stb
-  commit 3f9200a). The archives are kept in `third_party/_dl/`. `CMakeLists.txt` names the
-  folders, so a version change means changing it there.
+  (source, built static), Dear ImGui 1.93.0, metal-cpp 26.4, `stb/stb_image.h` and
+  `stb/stb_image_write.h` (nothings/stb commit 3f9200a) and `cgltf/cgltf.h` (v1.15). The archives
+  are kept in `third_party/_dl/`. `CMakeLists.txt` names the folders, so a version change means
+  changing it there.
+- Renderer changes now go into both `Renderer.swift` and `cpp/renderer/Renderer.cpp` (plus
+  `cpp/renderer/Uniforms.h` for uniform structs) until the Swift app is retired.
 - Every frame's GPU work runs inside a `gpu::FrameScope` (an autorelease pool for metal-cpp).
 - To compare with the Swift app, render the same view with both under `LEGGARA_FIXED_CLOCK=1` and a
   fixed `LEGGARA_EXPOSURE`, using bash (zsh doesn't word-split an unquoted `$ARGS`). Known
-  differences are listed under "Phase 2 results" in `PORT_PLAN.md`.
+  differences are listed under "Phase 3 results" in `PORT_PLAN.md`.
 
 ## Shaders: Slang sources, generated Metal
 

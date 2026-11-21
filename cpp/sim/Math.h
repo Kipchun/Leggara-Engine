@@ -141,44 +141,47 @@ inline float4x4 operator*(const float4x4& a, const float4x4& b) {
 }
 
 inline float4x4 float4x4::inverse() const {
-    // Element m[c][r] = column c, row r.
-    const float* m = &columns[0].x;
-    auto at = [m](int c, int r) { return m[c * 4 + r]; };
-    float inv[16];
-    // Standard cofactor formulas (as in MESA's gluInvertMatrix), written for column-major storage:
-    // the result is the transpose of the cofactor matrix divided by the determinant.
-    float a0 = at(0, 0) * at(1, 1) - at(0, 1) * at(1, 0);
-    float a1 = at(0, 0) * at(1, 2) - at(0, 2) * at(1, 0);
-    float a2 = at(0, 0) * at(1, 3) - at(0, 3) * at(1, 0);
-    float a3 = at(0, 1) * at(1, 2) - at(0, 2) * at(1, 1);
-    float a4 = at(0, 1) * at(1, 3) - at(0, 3) * at(1, 1);
-    float a5 = at(0, 2) * at(1, 3) - at(0, 3) * at(1, 2);
-    float b0 = at(2, 0) * at(3, 1) - at(2, 1) * at(3, 0);
-    float b1 = at(2, 0) * at(3, 2) - at(2, 2) * at(3, 0);
-    float b2 = at(2, 0) * at(3, 3) - at(2, 3) * at(3, 0);
-    float b3 = at(2, 1) * at(3, 2) - at(2, 2) * at(3, 1);
-    float b4 = at(2, 1) * at(3, 3) - at(2, 3) * at(3, 1);
-    float b5 = at(2, 2) * at(3, 3) - at(2, 3) * at(3, 2);
-    float det = a0 * b5 - a1 * b4 + a2 * b3 + a3 * b2 - a4 * b1 + a5 * b0;
-    float id = 1.0f / det;
-    inv[0]  = ( at(1, 1) * b5 - at(1, 2) * b4 + at(1, 3) * b3) * id;
-    inv[1]  = (-at(0, 1) * b5 + at(0, 2) * b4 - at(0, 3) * b3) * id;
-    inv[2]  = ( at(3, 1) * a5 - at(3, 2) * a4 + at(3, 3) * a3) * id;
-    inv[3]  = (-at(2, 1) * a5 + at(2, 2) * a4 - at(2, 3) * a3) * id;
-    inv[4]  = (-at(1, 0) * b5 + at(1, 2) * b2 - at(1, 3) * b1) * id;
-    inv[5]  = ( at(0, 0) * b5 - at(0, 2) * b2 + at(0, 3) * b1) * id;
-    inv[6]  = (-at(3, 0) * a5 + at(3, 2) * a2 - at(3, 3) * a1) * id;
-    inv[7]  = ( at(2, 0) * a5 - at(2, 2) * a2 + at(2, 3) * a1) * id;
-    inv[8]  = ( at(1, 0) * b4 - at(1, 1) * b2 + at(1, 3) * b0) * id;
-    inv[9]  = (-at(0, 0) * b4 + at(0, 1) * b2 - at(0, 3) * b0) * id;
-    inv[10] = ( at(3, 0) * a4 - at(3, 1) * a2 + at(3, 3) * a0) * id;
-    inv[11] = (-at(2, 0) * a4 + at(2, 1) * a2 - at(2, 3) * a0) * id;
-    inv[12] = (-at(1, 0) * b3 + at(1, 1) * b1 - at(1, 2) * b0) * id;
-    inv[13] = ( at(0, 0) * b3 - at(0, 1) * b1 + at(0, 2) * b0) * id;
-    inv[14] = (-at(3, 0) * a3 + at(3, 1) * a1 - at(3, 2) * a0) * id;
-    inv[15] = ( at(2, 0) * a3 - at(2, 1) * a1 + at(2, 2) * a0) * id;
+    // Cofactor expansion, computed in double precision: the inverse view-projection turns depth
+    // back into positions for TAA's reprojection, where float rounding in the inverse shows up as
+    // faint edge differences after 16 accumulated frames.
+    double m[4][4];   // m[c][r] = column c, row r
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++) m[c][r] = columns[c][r];
+    auto at = [&](int c, int r) { return m[c][r]; };
+    double a0 = at(0, 0) * at(1, 1) - at(0, 1) * at(1, 0);
+    double a1 = at(0, 0) * at(1, 2) - at(0, 2) * at(1, 0);
+    double a2 = at(0, 0) * at(1, 3) - at(0, 3) * at(1, 0);
+    double a3 = at(0, 1) * at(1, 2) - at(0, 2) * at(1, 1);
+    double a4 = at(0, 1) * at(1, 3) - at(0, 3) * at(1, 1);
+    double a5 = at(0, 2) * at(1, 3) - at(0, 3) * at(1, 2);
+    double b0 = at(2, 0) * at(3, 1) - at(2, 1) * at(3, 0);
+    double b1 = at(2, 0) * at(3, 2) - at(2, 2) * at(3, 0);
+    double b2 = at(2, 0) * at(3, 3) - at(2, 3) * at(3, 0);
+    double b3 = at(2, 1) * at(3, 2) - at(2, 2) * at(3, 1);
+    double b4 = at(2, 1) * at(3, 3) - at(2, 3) * at(3, 1);
+    double b5 = at(2, 2) * at(3, 3) - at(2, 3) * at(3, 2);
+    double id = 1.0 / (a0 * b5 - a1 * b4 + a2 * b3 + a3 * b2 - a4 * b1 + a5 * b0);
+    double inv[16] = {
+        ( at(1, 1) * b5 - at(1, 2) * b4 + at(1, 3) * b3) * id,
+        (-at(0, 1) * b5 + at(0, 2) * b4 - at(0, 3) * b3) * id,
+        ( at(3, 1) * a5 - at(3, 2) * a4 + at(3, 3) * a3) * id,
+        (-at(2, 1) * a5 + at(2, 2) * a4 - at(2, 3) * a3) * id,
+        (-at(1, 0) * b5 + at(1, 2) * b2 - at(1, 3) * b1) * id,
+        ( at(0, 0) * b5 - at(0, 2) * b2 + at(0, 3) * b1) * id,
+        (-at(3, 0) * a5 + at(3, 2) * a2 - at(3, 3) * a1) * id,
+        ( at(2, 0) * a5 - at(2, 2) * a2 + at(2, 3) * a1) * id,
+        ( at(1, 0) * b4 - at(1, 1) * b2 + at(1, 3) * b0) * id,
+        (-at(0, 0) * b4 + at(0, 1) * b2 - at(0, 3) * b0) * id,
+        ( at(3, 0) * a4 - at(3, 1) * a2 + at(3, 3) * a0) * id,
+        (-at(2, 0) * a4 + at(2, 1) * a2 - at(2, 3) * a0) * id,
+        (-at(1, 0) * b3 + at(1, 1) * b1 - at(1, 2) * b0) * id,
+        ( at(0, 0) * b3 - at(0, 1) * b1 + at(0, 2) * b0) * id,
+        (-at(3, 0) * a3 + at(3, 1) * a1 - at(3, 2) * a0) * id,
+        ( at(2, 0) * a3 - at(2, 1) * a1 + at(2, 2) * a0) * id,
+    };
     float4x4 r;
-    for (int c = 0; c < 4; c++) r.columns[c] = {inv[c * 4], inv[c * 4 + 1], inv[c * 4 + 2], inv[c * 4 + 3]};
+    for (int c = 0; c < 4; c++)
+        r.columns[c] = {float(inv[c * 4]), float(inv[c * 4 + 1]), float(inv[c * 4 + 2]), float(inv[c * 4 + 3])};
     return r;
 }
 

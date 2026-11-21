@@ -58,6 +58,7 @@ void handleCameraInput(const SDL_Event& e, OrbitCamera& camera) {
 
 /// The overlay panel: weather, time of day and moon phase, as in main.swift.
 void drawPanel(Renderer& renderer, WeatherAudio& audio, double gpuMs) {
+    // (The render scale is shown with the GPU time below: dynamic resolution moves it.)
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.75f);
     ImGui::Begin("Leggara Engine", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar);
@@ -85,7 +86,7 @@ void drawPanel(Renderer& renderer, WeatherAudio& audio, double gpuMs) {
 
     ImGui::Checkbox("Bloom & grading", &renderer.postEffects);
     ImGui::TextDisabled("Drag: orbit · Right/Shift-drag: pan\nScroll/pinch: zoom · Double-click: reset");
-    ImGui::TextDisabled("GPU %.2f ms", gpuMs);
+    ImGui::TextDisabled("GPU %.2f ms · scale %.0f%%", gpuMs, renderer.renderScale() * 100);
     ImGui::End();
 }
 
@@ -150,6 +151,7 @@ int runWindow(gpu::Device& device, const std::vector<std::string>& args) {
             if (!drawable) continue;
 
             auto cmd = device.commandBuffer();
+            renderer.adjustRenderScale();   // dynamic resolution
             renderer.encodeFrame(*cmd, drawable->texture());
 
             // The overlay, drawn on top of the tone-mapped image.
@@ -168,7 +170,10 @@ int runWindow(gpu::Device& device, const std::vector<std::string>& args) {
                 enc->end();
             }
 
-            cmd->onCompleted([&gpuMs](double ms) { gpuMs.store(ms); });
+            cmd->onCompleted([&gpuMs, &renderer](double ms) {
+                gpuMs.store(ms);
+                renderer.reportGPUTime(ms);
+            });
             cmd->present(*drawable);
             cmd->commit();
         }

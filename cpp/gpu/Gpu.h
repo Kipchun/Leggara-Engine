@@ -25,8 +25,15 @@ enum class PixelFormat {
     RG11B10Float,   // HDR scene targets: HDR range at half the bandwidth of RGBA16Float
     R16Float,
     R32Float,
+    RG16Float,
+    RG32Float,
     Depth32Float,
 };
+
+enum class TextureType { Tex2D, Tex2DArray, Tex3D };
+
+/// How draws connect their vertices.
+enum class Primitive { Triangles, TriangleStrip };
 
 /// What a texture is used for (combine with |).
 enum TextureUsage : uint32_t {
@@ -46,17 +53,31 @@ struct TextureDesc {
     uint32_t usage = Sampled;
     Memory memory = Memory::Private;
     const char* label = nullptr;
+    TextureType type = TextureType::Tex2D;
+    /// Depth of a 3D texture, or the number of layers of an array.
+    uint32_t depth = 1;
+    uint32_t mipLevels = 1;
 };
+
+/// Number of mip levels down to 1×1 for a square of the given size.
+inline uint32_t fullMipCount(uint32_t size) {
+    uint32_t levels = 1;
+    while (size > 1) { size /= 2; levels++; }
+    return levels;
+}
 
 class Texture {
 public:
     virtual ~Texture() = default;
     uint32_t width() const { return desc_.width; }
     uint32_t height() const { return desc_.height; }
+    uint32_t depth() const { return desc_.depth; }
+    uint32_t mipLevels() const { return desc_.mipLevels; }
     PixelFormat format() const { return desc_.format; }
     /// Copies the pixels to CPU memory. Only for Memory::Shared textures, after the GPU is done.
     virtual void read(void* destination, size_t bytesPerRow) const = 0;
-    /// Uploads pixels (whole texture).
+    /// Uploads pixels (mip level 0 of a 2D texture; Memory::Shared only. For GPU-only textures,
+    /// copy from a buffer with a CopyEncoder).
     virtual void write(const void* source, size_t bytesPerRow) = 0;
 
 protected:
@@ -123,6 +144,7 @@ enum class StoreAction { DontCare, Store };
 
 struct ColorAttachment {
     Texture* texture = nullptr;
+    uint32_t slice = 0;   // array layer
     LoadAction load = LoadAction::DontCare;
     StoreAction store = StoreAction::Store;
     float clear[4] = {0, 0, 0, 1};
@@ -130,6 +152,7 @@ struct ColorAttachment {
 
 struct DepthAttachment {
     Texture* texture = nullptr;
+    uint32_t slice = 0;   // array layer (shadow cascades)
     LoadAction load = LoadAction::Clear;
     StoreAction store = StoreAction::DontCare;
     float clear = 1;
@@ -173,10 +196,36 @@ public:
     template <typename T> void setBytes(Stage stage, uint32_t slot, const T& value) {
         setBytes(stage, slot, &value, sizeof(T));
     }
-    virtual void draw(uint32_t vertexCount, uint32_t instanceCount = 1, uint32_t firstVertex = 0) = 0;
+    /// Depth bias for the following draws (shadow maps: keeps surfaces from shadowing themselves).
+    virtual void setDepthBias(float bias, float slopeScale, float clamp) = 0;
+    virtual void draw(uint32_t vertexCount, uint32_t instanceCount = 1, uint32_t firstVertex = 0,
+                      Primitive primitive = Primitive::Triangles) = 0;
+    /// Indexed triangles with 32-bit indices.
+    virtual void drawIndexed(const Buffer& indices, uint32_t indexCount, uint32_t instanceCount = 1) = 0;
+    /// A draw whose arguments the GPU wrote: 4 words (vertex count, instance count, first vertex,
+    /// base instance) at `offset`.
+    virtual void drawIndirect(const Buffer& arguments, size_t offset, Primitive primitive = Primitive::Triangles) = 0;
+    /// An indexed draw whose arguments the GPU wrote: 5 words (index count, instance count, first
+    /// index, base vertex, base instance) at `offset`. The same layout in Metal and Vulkan.
+    virtual void drawIndexedIndirect(const Buffer& indices, const Buffer& arguments, size_t offset) = 0;
     virtual void end() = 0;
     /// The backend's own encoder object (for the ImGui glue inside the backend only).
     virtual void* native() = 0;
+};
+
+/// Copies, fills and mipmap generation (Metal: a blit encoder; Vulkan: transfer commands).
+class CopyEncoder {
+public:
+    virtual ~CopyEncoder() = default;
+    virtual void fill(Buffer& buffer, size_t offset, size_t size, uint8_t value) = 0;
+    virtual void copy(const Buffer& source, size_t sourceOffset, Buffer& destination, size_t destinationOffset,
+                      size_t size) = 0;
+    /// Copies tightly packed rows from a buffer into one layer and mip level of a texture.
+    virtual void copy(const Buffer& source, size_t sourceOffset, size_t bytesPerRow, Texture& destination,
+                      uint32_t slice, uint32_t level) = 0;
+    /// Fills every mip level below the first from the one above (box filter).
+    virtual void generateMipmaps(Texture& texture) = 0;
+    virtual void end() = 0;
 };
 
 /// A window image to draw into this frame.
@@ -201,6 +250,7 @@ public:
     virtual ~CommandBuffer() = default;
     virtual std::unique_ptr<ComputeEncoder> computeEncoder() = 0;
     virtual std::unique_ptr<RenderEncoder> renderEncoder(const RenderPassDesc& pass) = 0;
+    virtual std::unique_ptr<CopyEncoder> copyEncoder() = 0;
     virtual void present(Drawable& drawable) = 0;
     /// Called on another thread once the GPU has finished, with the GPU time in milliseconds.
     virtual void onCompleted(std::function<void(double gpuMilliseconds)> handler) = 0;

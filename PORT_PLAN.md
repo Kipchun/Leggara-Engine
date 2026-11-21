@@ -87,7 +87,7 @@ snapshot mode, at the same views, comparing images and GPU time.
    - Build and window: CMake, SDL3 window, ImGui sliders.
    - Code: the simulation code ported, and the GPU layer with the metal-cpp backend.
    - Done when it clears the screen and draws the sky on macOS.
-3. **Renderer on metal-cpp.** Port `Renderer.swift` pass by pass in the CLAUDE.md order: sky,
+3. **Renderer on metal-cpp.** _Done (see "Phase 3 results" below)._ Port `Renderer.swift` pass by pass in the CLAUDE.md order: sky,
    terrain, trees and grass, water, clouds, TAA, post, then shadows and the re-bake. Metal first,
    because it is closest to the current code, so differences come from the port, not the API.
    Snapshot mode and GPU timing come along. Done when every standard view matches the Swift app
@@ -229,3 +229,75 @@ What phase 2 taught, for the next phases:
 - **Comparisons.** zsh doesn't split an unquoted `$ARGS` into words, so a view's arguments in a
   variable reach the app as one string and are silently ignored (you get the default overview). Run
   comparison scripts with bash.
+
+## Phase 3 results (20 Nov 2026)
+
+`build/LeggaraEngine` now renders the whole scene: every pass of `Renderer.swift` is ported to
+`cpp/renderer/Renderer.cpp` in the same order with the same slots and settings. That covers terrain
+(heightmap, lighting bake and sliced re-bake, materials with the photographed textures), glTF trees
+and grass with GPU placement and culling (and the procedural fallbacks), shadow cascades, water and
+the shore distance field, clouds with light shafts and the composite, lightning and rain, TAA with
+upscaling from 75%, auto-exposure, bloom, and grading. The window app has dynamic resolution.
+New code in `cpp/assets` (`TerrainTextures`, `MeshAssets`: stb_image and cgltf v1.15).
+
+**Compared with the Swift app** (1280×800, `LEGGARA_FIXED_CLOCK=1`, auto-exposure on in both).
+Two runs of the Swift app differ by less than 0.01/255 except in the storm view:
+
+| View | Mean | p99 | Pixels > 2/255 |
+|---|---|---|---|
+| Overview | 0.57 | 5 | 4.4% |
+| Ground level | 0.60 | 3 | 1.9% |
+| Shore close-up | 0.81 | 4 | 3.6% |
+| Lake with trees | 0.40 | 2 | 0.7% |
+| Meadow | 0.61 | 3 | 1.9% |
+| Mountains from above | 0.73 | 4 | 4.6% |
+| Toward the sun | 0.40 | 3 | 1.1% |
+| Storm (vs the Swift run without a flash) | 0.36 | 2 | 0.5% |
+| Sunset over the lake | 0.44 | 3 | 1.1% |
+| Night sky | 0.12 | 1 | 0.3% |
+| Underwater | 0.08 | 2 | 0.3% |
+
+There is no color bias in any view (mean signed difference under 0.03), and auto-exposure lands
+within 0.1% of the Swift value. `--animate` (sun moving, shadow re-bake) and `LEGGARA_SNAPSHOT_SPIN`
+(TAA reprojection) match too (means 0.32 and 0.40). The storm view's lightning is random, so two
+Swift runs differ by ~50/255 there; the C++ render matches the run that had no flash on the last frame.
+
+What remains, each checked:
+
+- **Faint outlines along edges** (silhouettes, cloud edges, the sun disk): TAA accumulates 16 jittered
+  frames, so tiny float differences in the CPU-side matrices shift edges by fractions of a pixel. The
+  matrix inverse is now computed in double precision, which cut these by about a third (ground:
+  pixels over 2/255 from 4.9% to 1.9%). Evaluating matrix products in simd's fused order made no
+  difference, so that change was reverted.
+- **±1–3 noise on the photographed ground textures:** stb_image's JPEG decoder rounds slightly
+  differently from Apple's ImageIO (measured on the texture files: mean 0.03–0.11, max 3).
+  Expected, and the same on every platform from now on.
+
+**GPU time at 2560×1600** (two alternating rounds, rests between runs): overview 18.2–18.8 ms
+(Swift 19.3–19.6), rain 20.7–21.0 (20.1–21.1), storm 20.1–20.3 (20.3), shore close-up 21.9–22.2
+(22.2–23.7). So performance matches. Both apps are over the 16.6 ms budget today on this machine;
+that isn't something the port introduced.
+
+Not checked: the procedural fallbacks (tree and grass shapes when the models are missing). Both apps
+always find `resources/`, so those paths don't run; their pipelines are only built when needed.
+The window was checked to start, run (dynamic resolution steps 0.75 → 0.60 under load) and quit
+cleanly with steady memory; the sliders and camera were tried by hand after phase 2.
+
+What phase 3 taught, for the next phases:
+
+- **GPU layer additions:** 2D array and 3D textures with mipmaps; a `CopyEncoder` (fill, buffer and
+  buffer-to-texture copies, mipmap generation); indexed, indirect and indexed-indirect draws;
+  triangle strips; depth bias; render targets that are one slice of an array. Each maps directly to
+  Vulkan (`vkCmdFillBuffer`, `vkCmdCopyBufferToImage`, a blit chain, `vkCmdDraw*Indirect`, …).
+- **Barriers the Vulkan backend will need**, from the order in `encodeFrame`: grass args fill →
+  grass placement → grass draws; tree args copy → cull → tree draws in the shadow and scene passes;
+  re-bake → terrain lighting reads; cloud shadow compute → terrain, vegetation, water and cloud
+  reads; scene color and depth → water; depth → clouds → composite; HDR → TAA → rain → luminance
+  and bloom → tone mapping; TAA history ping-pong between frames. Metal tracks all of these today.
+- **Uploads go through staging buffers and copies**, so all GPU textures can stay private (the
+  Vulkan way); `Texture::write` is only for shared textures.
+- **The glTF reader must keep the Swift reader's rules:** only a node's `matrix` counts (no TRS),
+  first mesh in depth-first order, first primitive. cgltf would otherwise apply TRS too.
+- **Mesh textures:** the Swift loader's premultiply / un-premultiply round trip (through
+  CoreGraphics) is reproduced, so cut-out edges and the fill colors under them match.
+- **Matrix precision matters for TAA comparisons**: keep the inverse in double precision.

@@ -1,8 +1,12 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
+#include <vector>
 
+#include "../assets/MeshAssets.h"
 #include "../gpu/Gpu.h"
 #include "../sim/Atmosphere.h"
 #include "../sim/Camera.h"
@@ -12,8 +16,8 @@
 
 namespace leggara {
 
-/// Tunables, as in the `*Config` enums at the top of Renderer.swift (only the ones the passes
-/// ported so far use).
+// Tunables, as in the `*Config` enums at the top of Renderer.swift.
+
 namespace ExposureConfig {
 /// Average brightness the auto-exposure aims for.
 constexpr float key = 0.16f;
@@ -22,6 +26,39 @@ constexpr float compensation = 0.7f;
 /// How quickly exposure adapts, per second.
 constexpr float adaptationRate = 1.5f;
 }  // namespace ExposureConfig
+
+namespace VegetationConfig {
+constexpr int maxBlades = 150'000;   // per layer
+constexpr int maxTrees = 40'000;
+/// Grass layers: (cell size, inner radius, outer radius) in meters. Fine near, sparser further out.
+struct GrassLayer { float cell, inner, outer; };
+constexpr std::array<GrassLayer, 2> grassLayers{{{0.18f, 0, 35}, {0.45f, 35, 90}}};
+inline const float2 windDirection = [] {
+    float l = std::sqrt(0.92f * 0.92f + 0.39f * 0.39f);
+    return float2(0.92f / l, 0.39f / l);
+}();
+constexpr int bladeVertices = 7;     // triangle strip per blade
+constexpr int treeVertices = 486;    // triangle list per tree (trunk + 5 branch tiers)
+/// Mesh grass (when the clump models are found): one clump candidate per cell (m) out to the
+/// radius (m) around the camera, and slots per clump type.
+constexpr float grassClumpCell = 1.4f;
+constexpr float grassClumpRadius = 80;
+constexpr int grassClumpCapacity = 8192;
+}  // namespace VegetationConfig
+
+namespace ShadowConfig {
+constexpr uint32_t resolution = 2048;
+/// Far distance (m) of each cascade; trees cast into all, grass only into the first.
+constexpr std::array<float, 3> splits{40, 150, 600};
+/// How far behind the visible area (towards the sun) casters can be and still cast in.
+constexpr float casterReach = 1500;
+/// Redraw cascade i every updateInterval[i] frames. Trees and the sun don't move, so the far
+/// cascades stay valid between updates (they keep the matrix they were drawn with); only the
+/// nearest one, with the swaying grass, needs every frame.
+constexpr std::array<int, 3> updateInterval{1, 2, 4};
+/// Extra size for cascades that update less often, so they still cover the view in between.
+constexpr std::array<float, 3> margin{1.0f, 1.1f, 1.1f};
+}  // namespace ShadowConfig
 
 namespace GradingConfig {
 /// How much of the blurred bloom image is blended in (energy-conserving mix).
@@ -36,22 +73,53 @@ constexpr float3 highlightTint{1.04f, 1.0f, 0.95f};
 }  // namespace GradingConfig
 
 namespace TAAConfig {
-/// Strength of the sharpening applied when tone mapping (it offsets the softness TAA adds; the
-/// tone mapping pass applies it already, so the image is sharpened the same way as the Swift app's).
+/// The scene is rendered at a fraction of the screen resolution (per axis) and TAA rebuilds
+/// the full-resolution image from the jittered frames over time (temporal upscaling).
+/// In the app the fraction adapts to hold the frame time (dynamic resolution); snapshots use the default.
+constexpr float renderScale = 0.75f;
+constexpr float minRenderScale = 0.6f;
+constexpr float maxRenderScale = 0.85f;
+/// GPU time per frame the dynamic resolution aims to stay under (60 fps is 16.7 ms).
+constexpr double targetFrameMs = 14.5;
+/// How much of each new frame is blended into the history (lower = smoother, slower to react).
+constexpr float newFrameWeight = 0.1f;
+/// Strength of the sharpening applied when tone mapping.
 constexpr float sharpening = 0.25f;
+constexpr int jitterFrames = 16;
 }  // namespace TAAConfig
 
 namespace CloudConfig {
 constexpr float baseHeight = 320;
+constexpr uint32_t noiseSize = 128;
+/// Clouds are ray-marched at 1/resolutionDivisor of the screen size, then upscaled.
+constexpr uint32_t resolutionDivisor = 2;   // of the internal render size (which is already 75% of the screen)
+/// Cloud shadow map resolution and the half-size (m) of the area it covers. Lookups follow the
+/// sun ray down to y = 0, so the map must reach past the terrain by how far the sun ray drifts
+/// sideways while dropping from the highest cloud top: the lower the sun, the further.
+constexpr uint32_t shadowMapSize = 512;
+float shadowHalfExtent(float3 light);
 }  // namespace CloudConfig
 
-/// Owns everything GPU-side; `encodeFrame` is the per-frame pass list. Phase 2 has the sky and
-/// the post chain's ends (auto-exposure, tone mapping); the other passes of Renderer.swift
-/// come in phase 3, in the order CLAUDE.md lists them.
+namespace RainConfig {
+constexpr int maxDrops = 10000;
+/// Drops are drawn in a box of this half size (m) around the camera.
+constexpr float boxHalfSize = 30;
+}  // namespace RainConfig
+
+namespace TerrainConfig {
+constexpr float sizeMeters = 1024;
+constexpr uint32_t cellsPerSide = 1024;   // 1 m grid spacing
+constexpr uint32_t verticesPerSide = cellsPerSide + 1;
+constexpr float metersPerCell = sizeMeters / float(cellsPerSide);
+constexpr float waterLevel = 18;
+}  // namespace TerrainConfig
+
+/// Owns everything GPU-side; `encodeFrame` is the per-frame pass list (CLAUDE.md lists it).
 class Renderer {
 public:
-    /// Compiles the shaders and builds the one-time tables. Throws std::runtime_error
-    /// ("Pipeline creation failed: …") if a shader doesn't compile.
+    /// Compiles the shaders, loads the assets and bakes the one-time data (heightmap, materials,
+    /// tree placement, shore distance...). Throws std::runtime_error ("Pipeline creation failed: …")
+    /// if a shader doesn't compile.
     Renderer(gpu::Device& device, gpu::PixelFormat outputFormat);
     ~Renderer();
 
@@ -63,6 +131,7 @@ public:
     bool postEffects = true;
     /// Snapshots jump straight to the right exposure instead of adapting over a second or two.
     bool adaptExposureInstantly = false;
+
     /// Snapshot mode with `LEGGARA_FIXED_CLOCK=1`: frames run on a clock that starts 100 s after
     /// startup and advances by exactly 1/60 s per frame, so identical runs give identical images.
     void startFixedClock() { fixedClock_ = lastTime_ = 100; }
@@ -70,6 +139,12 @@ public:
 
     /// Encodes a full frame into `output` (the window's drawable or a snapshot texture).
     void encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& output);
+
+    /// Dynamic resolution (window app): call with each finished frame's GPU time, and before
+    /// encoding a frame.
+    void reportGPUTime(double milliseconds) { lastGPUTime_.store(milliseconds); }
+    void adjustRenderScale();
+    float renderScale() const { return renderScale_; }
 
     float exposure() const { return exposure_; }
     /// Last measured average scene luminance (what auto-exposure aims from).
@@ -80,34 +155,129 @@ public:
 private:
     void updateLights();
     void updateExposure(float dt);
-    Grading currentGrading() const;
+    void rebakeTerrainLighting(gpu::ComputeEncoder& encoder);
+    ShadowUniforms shadowCascades(float aspect) const;
+    Grading currentGrading(int bloomLevels) const;
+    void encodeBloom(gpu::CommandBuffer& commandBuffer, gpu::Texture& source);
+    void drawTrees(gpu::RenderEncoder& encoder, int view);
+    void drawGrassClumps(gpu::RenderEncoder& encoder, uint32_t textureSlot);
     gpu::Texture& ensureTarget(std::unique_ptr<gpu::Texture>& texture, uint32_t width, uint32_t height,
-                               gpu::PixelFormat format, uint32_t usage, const char* label);
+                               gpu::PixelFormat format);
+
+    // One-time setup (as the static generate… functions in Renderer.swift).
+    void generateHeightMap(gpu::ComputePipeline& pipeline);
+    void generateShoreDistance(gpu::Library& water);
+    void generateCloudNoise(gpu::ComputePipeline& pipeline);
+    std::unique_ptr<gpu::Texture> generateTerrainLighting(float3 light);
+    void generateTransmittanceLUT(gpu::ComputePipeline& pipeline);
+    void generateMaterials(gpu::ComputePipeline& pipeline);
+    void placeTrees(gpu::ComputePipeline& pipeline, int types);
+    void makeTerrainIndices();
 
     gpu::Device& device_;
     double lastTime_ = 0;
     std::optional<double> fixedClock_;
 
-    // Sky and HDR
     /// Everything is rendered and lit in linear HDR and only tone mapped at the end. RG11B10 is a
     /// packed 32-bit float format: HDR range at half the memory traffic of 16-bit RGBA (no alpha needed).
     static constexpr gpu::PixelFormat hdrFormat = gpu::PixelFormat::RG11B10Float;
     static constexpr gpu::PixelFormat depthFormat = gpu::PixelFormat::Depth32Float;
-    std::unique_ptr<gpu::Library> skyLibrary_, postLibrary_;
+
+    std::unique_ptr<gpu::Library> terrainLibrary_, cloudLibrary_, weatherLibrary_, waterLibrary_, skyLibrary_,
+        postLibrary_, vegetationLibrary_, materialLibrary_;
+
+    // Terrain
+    std::unique_ptr<gpu::RenderPipeline> terrainPipeline_;
+    std::unique_ptr<gpu::Buffer> terrainIndices_;
+    uint32_t terrainIndexCount_ = 0;
+    std::unique_ptr<gpu::Texture> heightMap_;
+    /// Per heightmap point: shadow height (r), shadow caster distance (g), ambient occlusion (b).
+    /// Two copies: shaders read the front one while the back one is re-baked for the moving sun,
+    /// a slice of rows per frame, then they swap.
+    std::array<std::unique_ptr<gpu::Texture>, 2> terrainLightingTextures_;
+    int terrainLightingFront_ = 0;
+    gpu::Texture& terrainLighting() const { return *terrainLightingTextures_[terrainLightingFront_]; }
+    std::unique_ptr<gpu::ComputePipeline> terrainLightingPipeline_;
+    float3 bakedLightDirection_{0, 1, 0};
+    struct Rebake { float3 direction; int slice; };
+    std::optional<Rebake> rebake_;
+    static constexpr int rebakeSlices = 8;
+    /// Terrain materials (grass, rock, sand, dirt, snow, wet sand): color + AO, and normal/roughness/height.
+    /// Photographed textures where available (TerrainTextures), procedural otherwise.
+    std::unique_ptr<gpu::Texture> materialAlbedo_, materialSurface_;
+
+    // Clouds
+    std::unique_ptr<gpu::RenderPipeline> cloudPipeline_, compositePipeline_;
+    std::unique_ptr<gpu::Texture> cloudNoise_, cloudTarget_, cloudShadowMap_;
+    std::unique_ptr<gpu::ComputePipeline> cloudShadowPipeline_;
+
+    // Water
+    std::unique_ptr<gpu::RenderPipeline> waterPipeline_;
+    std::unique_ptr<gpu::Texture> shoreDistance_;
+    /// The opaque scene is drawn here first so the water can see (and refract) what's below it.
+    std::unique_ptr<gpu::Texture> sceneColorTarget_;
+
+    // Vegetation
+    std::unique_ptr<gpu::ComputePipeline> grassGeneratePipeline_;
+    std::unique_ptr<gpu::RenderPipeline> grassPipeline_, treePipeline_;
+    /// One blade list per grass layer (near, far), each with its own indirect draw arguments
+    /// (the GPU writes the instance count). Separate so shadows can use just the near layer.
+    std::vector<std::unique_ptr<gpu::Buffer>> grassBlades_, grassArgs_;
+    /// Grass clump models (none: procedural blades). With them, grassBlades/grassArgs hold a single
+    /// list: one block of `grassClumpCapacity` slots and one indexed draw per clump type.
+    std::optional<MeshSet> grassMeshes_;
+    std::unique_ptr<gpu::Buffer> trees_;
+    /// Indirect draw arguments, 5 words (20 bytes) per tree type; the GPU writes the instance counts.
+    std::unique_ptr<gpu::Buffer> treeArgs_;
+    /// Tree models from resources/mesh (none: the procedural conifer is drawn instead).
+    std::optional<MeshSet> treeMeshes_;
+    /// Slots per tree type in `trees`: type k's instances start at k * treeCapacity.
+    int treeCapacity_ = 0;
+    int treeTypes_ = 1;
+    /// Per frame, the trees inside each view (0: camera, 1-3: shadow cascades), so no pass draws
+    /// trees it can't see. Same layout per view as `trees`, and draw arguments as in `treeArgs`;
+    /// `treeArgsZero` resets them (instance counts zero) before the cull pass counts them up.
+    std::unique_ptr<gpu::ComputePipeline> treeCullPipeline_;
+    std::unique_ptr<gpu::Buffer> culledTrees_, culledTreeArgs_, treeArgsZero_;
+    static constexpr int treeViews = 4;
+
+    // Object shadows (cascaded shadow map, sun's point of view)
+    std::unique_ptr<gpu::Texture> shadowMap_;
+    std::unique_ptr<gpu::RenderPipeline> treeShadowPipeline_, grassShadowPipeline_;
+    std::optional<std::array<float4x4, 3>> cascadeMatrices_;   // the matrix each cascade was last drawn with
+    std::array<float, 3> cascadeTexels_{0, 0, 0};
+
+    // Rain and lightning
+    std::unique_ptr<gpu::RenderPipeline> rainPipeline_, boltPipeline_;
+
+    // Sky and HDR
     std::unique_ptr<gpu::RenderPipeline> skyPipeline_, tonemapPipeline_;
     std::unique_ptr<gpu::ComputePipeline> skyViewPipeline_, luminancePipeline_;
-    std::unique_ptr<gpu::Texture> transmittanceLUT_, skyViewLUT_;
-    std::unique_ptr<gpu::Texture> hdrTarget_, depthTarget_;
-    /// Stand-in for the bloom chain until it's ported: a single black texel.
-    std::unique_ptr<gpu::Texture> blackBloom_;
+    std::unique_ptr<gpu::Texture> transmittanceLUT_, skyViewLUT_, hdrTarget_;
     std::unique_ptr<gpu::Buffer> luminanceBuffer_;
     float exposure_ = 1;
+
+    // Bloom and color grading
+    std::unique_ptr<gpu::RenderPipeline> bloomDownPipeline_, bloomUpPipeline_;
+    std::vector<std::unique_ptr<gpu::Texture>> bloomMips_;
+
+    // Temporal anti-aliasing
+    std::unique_ptr<gpu::RenderPipeline> taaPipeline_;
+    std::array<std::unique_ptr<gpu::Texture>, 2> historyTargets_;   // ping-pong: read one, write the other
+    std::unique_ptr<gpu::Texture> displayTarget_, depthTarget_;
+    int historyIndex_ = 0;
+    bool historyValid_ = false;
+    float4x4 previousViewProjection_;
+    int frameIndex_ = 0;
+    /// Current internal render scale (dynamic resolution) and the GPU time of the last finished frame.
+    float renderScale_ = TAAConfig::renderScale;
+    std::atomic<double> lastGPUTime_{0};
+    int scaleCooldown_ = 0;
 
     /// The sun and moon this frame (LEGGARA_SUN pins the sun).
     float3 sunDirection_{0, 1, 0};
     float3 moonDirection_{0, -1, 0};
     /// The main light this frame: the sun by day, the moon by night (direction towards it, and its color).
-    /// Not used by the sky; terrain and the rest of the scene light with it in phase 3.
     float3 lightDirection_ = normalize(float3(0.75f, 0.5f, 0.43f));
     float3 lightColor_{};
 };

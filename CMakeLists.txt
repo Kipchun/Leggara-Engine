@@ -18,9 +18,10 @@ set(THIRD_PARTY ${CMAKE_SOURCE_DIR}/third_party)
 set(SDL_DIR ${THIRD_PARTY}/SDL3-3.4.20)
 set(IMGUI_DIR ${THIRD_PARTY}/imgui-1.93.0)
 set(METAL_CPP_DIR ${THIRD_PARTY}/metal-cpp)     # metal-cpp 26.4
-set(STB_DIR ${THIRD_PARTY}/stb)                 # stb_image_write.h, nothings/stb 3f9200a
+set(STB_DIR ${THIRD_PARTY}/stb)                 # stb_image.h + stb_image_write.h, nothings/stb 3f9200a
+set(CGLTF_DIR ${THIRD_PARTY}/cgltf)             # cgltf.h v1.15
 
-foreach(dir ${SDL_DIR} ${IMGUI_DIR} ${METAL_CPP_DIR} ${STB_DIR})
+foreach(dir ${SDL_DIR} ${IMGUI_DIR} ${METAL_CPP_DIR} ${STB_DIR} ${CGLTF_DIR})
     if(NOT EXISTS ${dir})
         message(FATAL_ERROR "Missing ${dir}: unpack the dependencies into third_party/ (see CLAUDE.md)")
     endif()
@@ -51,6 +52,9 @@ add_executable(leggara
     cpp/app/main.cpp
     cpp/app/Snapshot.cpp
     cpp/app/StbImpl.cpp
+    cpp/assets/Assets.cpp
+    cpp/assets/MeshAssets.cpp
+    cpp/assets/TerrainTextures.cpp
     cpp/sim/Camera.cpp
     cpp/sim/TimeOfDay.cpp
     cpp/sim/Weather.cpp
@@ -59,10 +63,14 @@ add_executable(leggara
     cpp/gpu/metal/MetalBackend.cpp
     cpp/gpu/metal/MetalImGui.cpp)
 set_target_properties(leggara PROPERTIES OUTPUT_NAME LeggaraEngine)
-target_include_directories(leggara PRIVATE ${METAL_CPP_DIR} ${STB_DIR})
+target_include_directories(leggara PRIVATE ${METAL_CPP_DIR} ${STB_DIR} ${CGLTF_DIR})
 # Shaders: the generated Metal next to the Swift sources (Scripts/build_shaders.py writes them),
 # compiled from source at startup. LEGGARA_SHADER_DIR in the environment overrides this.
-target_compile_definitions(leggara PRIVATE LEGGARA_SHADER_DIR="${CMAKE_SOURCE_DIR}/Sources/LeggaraEngine")
+# Assets (resources/) are read from the working directory or, failing that, the project folder.
+target_compile_definitions(leggara PRIVATE
+    LEGGARA_SHADER_DIR="${CMAKE_SOURCE_DIR}/Sources/LeggaraEngine"
+    LEGGARA_PROJECT_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(leggara PRIVATE -Wall -Wextra -Wno-unused-parameter)
+set_source_files_properties(cpp/app/StbImpl.cpp cpp/assets/MeshAssets.cpp PROPERTIES COMPILE_OPTIONS "-w")   # third-party code
 target_link_libraries(leggara PRIVATE imgui SDL3::SDL3-static
     "-framework Metal" "-framework QuartzCore" "-framework Foundation")
