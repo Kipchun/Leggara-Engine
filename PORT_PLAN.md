@@ -98,7 +98,8 @@ snapshot mode, at the same views, comparing images and GPU time.
    - Done when it runs clean under validation and its snapshots match the Metal backend.
 5. **Windows and Linux.** CI builds for both (GitHub Actions), and testing on real GPUs: at
    least one NVIDIA, AMD or Intel on Windows, and one on Linux. Done when both run and match.
-6. **Retire the Swift version.** Move the docs, `CLAUDE.md` and the `/snapshot` skill to the C++
+6. **Retire the Swift version.** _Mostly done, ahead of phase 5 (see "Phase 6" below): the Swift
+   app is in `legacy/`, docs and the `/snapshot` skill describe the C++ build; not merged into `main` yet._ Move the docs, `CLAUDE.md` and the `/snapshot` skill to the C++
    build, then merge into `main`.
 
 ## Risks
@@ -376,3 +377,39 @@ What phase 4 taught, for the next phases:
 - **SDL checks the loader's surface extensions when loading it**, so on macOS the loader must be
   pointed at the SDK's drivers first (`gpu::configureVulkanLoader`).
 - **vk-bootstrap v1.4.363 is five source files** (two more than its older releases), about 1.6 MB.
+
+## Phase 6: the Swift version retired (20 Nov 2026)
+
+Done before phase 5, so the C++ version can move to Windows (RTX 3060 Ti) as the main code.
+
+- **Swift app → `legacy/`** (`Package.swift`, `Sources/`, with a frozen copy of the generated Metal
+  shaders). It still builds and renders the same images (`swift build --package-path legacy`, run
+  from the project root); CI now builds it from there. It is no longer developed.
+- **Shaders are generated at build time** into `build/shaders/metal` and `build/shaders/spirv`
+  (`build_shaders.py --metal/--spirv`); nothing generated is committed any more. The script reads and
+  writes UTF-8 explicitly (Windows' default code page can't read the sources), and also finds the
+  Vulkan SDK's `slangc`.
+- **Dependencies are pinned in `CMakeLists.txt`** (URL + SHA-256) and downloaded on the first configure
+  where `third_party/` doesn't have them. Tested offline here (the same archives through `file://`
+  URLs, empty `third_party/`): every file passes its hash check, the build completes, and both
+  backends render identically to the normal build.
+- **Windows build changes, not compiled on Windows yet:** Metal, metal-cpp and Objective-C++ only on
+  Apple; Vulkan the only backend elsewhere; MSVC flags (`/W3 /utf-8`, `NOMINMAX`); the macOS loader
+  setup only on Apple. `cpp/tools/imgdiff` replaces the macOS-only comparison script.
+- **Docs:** `CLAUDE.md`, `README.md`, `PROGRESS.md` and the `/snapshot` skill describe the C++ engine on
+  both platforms.
+- **Not done:** merging into `main` (after Windows works), a CI for the C++ build (phase 5).
+
+**Phase 5 on Windows, what to look at first:**
+
+1. Configure and build (`cmake -S . -B build`, `cmake --build build --config Release`). The first
+   compile of MSVC-specific problems, if any, will show here.
+2. `build\Release\LeggaraEngine.exe --snapshot out.png 1280x800 --weather 0.25` should end with
+   `Vulkan validation messages: 0`. NVIDIA's driver is stricter than MoltenVK in places; any message
+   is a real bug in the backend.
+3. Compare the standard views with the Mac's renders (copy a few PNGs over): expect under ~1/255
+   mean difference against the Metal backend, more only where GPUs round differently.
+4. Window: resizing (swap chain recreation was never exercised on the Mac), sliders, camera.
+5. GPU time at 2560×1600 with `LEGGARA_VALIDATION=0`: the first real-driver Vulkan numbers.
+6. The Windows Vulkan SDK brings its own Slang; if its SPIR-V behaves differently, put the same
+   Slang release as the Mac's (2026.21) in `.tools/` or set `SLANGC`.

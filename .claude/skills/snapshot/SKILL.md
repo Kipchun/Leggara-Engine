@@ -1,20 +1,24 @@
 ---
 name: snapshot
-description: Render Leggara Engine offscreen snapshots of the standard views, check how they look, and measure GPU frame time at Retina. Use after any rendering change, to compare before/after, or when asked how the engine looks or performs.
+description: Render Leggara Engine offscreen snapshots of the standard views, check how they look, compare before/after or Metal against Vulkan, and measure GPU frame time at 2560x1600. Use after any rendering change, to compare before/after, or when asked how the engine looks or performs.
 ---
 
 # Snapshot and review
 
-Screen capture isn't available, so this is how rendering changes get verified.
+Rendering changes are verified with offscreen snapshots (screen capture isn't available on the Mac
+this was developed on). `ENGINE` below is the built program: `build/LeggaraEngine` with Make or
+Ninja (macOS, Linux), `build\Release\LeggaraEngine.exe` with Visual Studio (Windows). `IMGDIFF` is
+`build/imgdiff` (`build\Release\imgdiff.exe`).
 
 ## 1. Build
 
 ```bash
-swift build 2>&1 | grep -E "error|warning|Build"
+cmake --build build --config Release 2>&1 | grep -E "error|warning: "
 ```
 
-Shaders compile at app start: if a snapshot prints `Pipeline creation failed`, the error message
-names the shader problem.
+On macOS use the CMake in `.tools/` (see CLAUDE.md). The build also compiles the shaders. Metal
+compiles its shaders when the app starts: if a snapshot prints `Pipeline creation failed`, the
+message names the shader problem.
 
 ## 2. Render the views that the change affects
 
@@ -36,34 +40,44 @@ Write scratch images to the session scratchpad, not the project. Standard views
 | Underwater | `--weather 0.25 --camera 0.6,-0.5,4,15,-288,283` |
 
 ```bash
-.build/debug/LeggaraEngine --snapshot "$SCRATCH/view.png" <arguments> | tail -1
+ENGINE --snapshot "$SCRATCH/view.png" <arguments> | tail -3
 ```
 
-For detail, render at `2560x1600` and crop with `sips -c HEIGHT WIDTH --cropOffset Y X in.png --out crop.png`.
-Compare with and without a feature where possible (`--no-post`, env vars in CLAUDE.md).
+- Vulkan snapshots end with `Vulkan validation messages: N`; anything above 0 is a bug to look at
+  (the messages are printed above it).
+- Scripts with several views: run them in bash (or PowerShell) with each view's arguments split
+  into words; zsh doesn't split an unquoted variable, and the app then renders the default view.
+- For detail, render at `2560x1600` and crop (macOS: `sips -c HEIGHT WIDTH --cropOffset Y X in.png --out crop.png`).
+- Compare with and without a feature where possible (`--no-post`, env vars in CLAUDE.md).
 
-For a before/after comparison that should look the same (a refactor, a shader port), render both
-with `LEGGARA_FIXED_CLOCK=1`: frames then run on a fixed clock, so any pixel difference comes from
-the change. Two identical runs differ by under 0.1/255 on average; the storm view (random lightning)
-and the procedural grass/tree fallback (random placement order) stay noisy.
+**Comparisons.** For a change that should look the same (a refactor, a shader port), render both
+with `LEGGARA_FIXED_CLOCK=1`, so any pixel difference comes from the change, and compare with
+`IMGDIFF a.png b.png 0,0,1280,800 diff.png` (the diff image is |b − a| × 16; look at it). Two
+identical runs differ by under 0.01/255 on average. The storm view (random lightning) and the
+procedural grass/tree fallback stay noisy. Where both backends exist (macOS), Metal and Vulkan
+renders of the same view differ by under 1/255 on average with no color shift; more means one of
+them is wrong.
 
 ## 3. Look at every image
 
 Read the PNGs and check for: black or blown-out areas, banding, repeating patterns, hard seams,
-shimmer or ghosting (`LEGGARA_SNAPSHOT_SPIN=0.01`), and a camera that ended up underground.
+shimmer or ghosting (`LEGGARA_SNAPSHOT_SPIN=0.01`), dark or inside-out grass and leaves (winding),
+and a camera that ended up underground.
 
 ## 4. Measure
 
 ```bash
-.build/debug/LeggaraEngine --snapshot "$SCRATCH/b.png" 2560x1600 <arguments> | grep GPU
+LEGGARA_VALIDATION=0 ENGINE --snapshot "$SCRATCH/b.png" 2560x1600 <arguments> | grep GPU
 ```
 
 Budget: under 16.6 ms. Measure overview, rain (`--weather 0.5`), storm (`--weather 1`) and the shore
 close-up. Numbers vary ±1 ms between runs; re-run anything surprising, and wait ~20 s first if many
-renders just ran.
+renders just ran. Vulkan validation must be off for timing (`LEGGARA_VALIDATION=0`). Vulkan on macOS
+runs through MoltenVK: don't judge Vulkan performance from it.
 
 ## 5. Report
 
-State what was checked, what was seen, the frame times (before → after when relevant), and anything
-not verified (for example motion, which stills can't show). Copy only images worth showing the user
-into the project root with descriptive names.
+State what was checked (which backend and GPU), what was seen, the frame times (before → after
+when relevant), the validation count for Vulkan runs, and anything not verified (for example
+motion, which stills can't show). Copy only images worth showing the user into `images/` with
+descriptive names.

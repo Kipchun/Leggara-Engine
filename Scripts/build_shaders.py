@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compiles the Slang shaders in Shaders/ to Metal Shading Language (for the Swift app and the C++
-Metal backend) and, with --spirv, to SPIR-V for the C++ Vulkan backend.
+"""Compiles the Slang shaders in Shaders/ for the engine's two GPU backends: Metal Shading Language
+(--metal) and SPIR-V for Vulkan (--spirv). The CMake build runs it; generated files live in the
+build folder, not in git.
 
-Each entry point is compiled on its own (so it only takes the resources it uses, at the
-registers the Slang source declares) and wrapped in a namespace named after it; the results for
-one .slang file are merged into Sources/LeggaraEngine/<Name>.metal, which the app compiles at
-startup as before. Entry points are then found as "<entry>::<entry>".
+Metal (--metal OUTDIR): each entry point is compiled on its own (so it only takes the resources it
+uses, at the registers the Slang source declares) and wrapped in a namespace named after it; the
+results for one .slang file are merged into OUTDIR/<Name>.metal, which the app compiles at startup.
+Entry points are then found as "<entry>::<entry>".
 
 Register numbers in the Slang source are the Metal binding slots: b/t (buffers) -> [[buffer(N)]],
 t (read textures) and u (writable textures) -> [[texture(N)]], s -> [[sampler(N)]]. Slang ignores
@@ -25,9 +26,10 @@ scalarBlockLayout), so structs pack like the C++ ones and like Metal (float3 tak
 Vulkan backend computes the same number. The script rewrites the Binding and DescriptorSet
 decorations in the SPIR-V itself, so the Slang sources need no Vulkan annotations.
 
-Usage: python3 Scripts/build_shaders.py [--spirv OUTDIR] [Name ...]    (default: every Shaders/*.slang)
-  --spirv OUTDIR   write SPIR-V and layouts to OUTDIR instead of the .metal files
-Slang: $SLANGC, else .tools/slang-*/bin/slangc, else slangc on PATH.
+Usage: python3 Scripts/build_shaders.py (--metal OUTDIR | --spirv OUTDIR) [Name ...]
+       (default: every Shaders/*.slang)
+Slang: $SLANGC, else .tools/slang-*/bin/slangc, else the Vulkan SDK's ($VULKAN_SDK/bin or Bin),
+else slangc on PATH.
 """
 import glob
 import os
@@ -40,7 +42,6 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHADERS = os.path.join(ROOT, "Shaders")
-OUT_DIR = os.path.join(ROOT, "Sources", "LeggaraEngine")
 # Silenced warnings: registers without Vulkan bindings (Vulkan comes later), and registers shared
 # between entry points that never run together (Metal has a separate slot space per stage).
 DISABLED_WARNINGS = "39029,39001,39013"
@@ -49,12 +50,20 @@ DISABLED_WARNINGS = "39029,39001,39013"
 def find_slangc():
     if os.environ.get("SLANGC"):
         return os.environ["SLANGC"]
-    tools = sorted(glob.glob(os.path.join(ROOT, ".tools", "slang-*", "bin", "slangc")))
+    exe = "slangc.exe" if os.name == "nt" else "slangc"
+    tools = sorted(glob.glob(os.path.join(ROOT, ".tools", "slang-*", "bin", exe)))
     if tools:
         return tools[-1]
+    sdk = os.environ.get("VULKAN_SDK")
+    if sdk:
+        for sub in ("bin", "Bin"):
+            path = os.path.join(sdk, sub, exe)
+            if os.path.exists(path):
+                return path
     found = shutil.which("slangc")
     if not found:
-        sys.exit("slangc not found: set SLANGC, or unpack a Slang release into .tools/")
+        sys.exit("slangc not found: set SLANGC, install the Vulkan SDK (it includes Slang), "
+                 "or unpack a Slang release into .tools/")
     return found
 
 
@@ -69,7 +78,7 @@ def source_with_includes(path, seen=None):
     if path in seen:
         return ""
     seen.add(path)
-    text = open(path).read()
+    text = open(path, encoding="utf-8").read()
     for inc in re.findall(r'#include\s+"([^"]+)"', text):
         text += "\n" + source_with_includes(os.path.join(os.path.dirname(path), inc), seen)
     return text
@@ -176,7 +185,7 @@ def patch_spirv(path, entry, stage, decls):
 
 def build_spirv(name, slangc, out_dir):
     src = os.path.join(SHADERS, name + ".slang")
-    text = open(src).read()
+    text = open(src, encoding="utf-8").read()
     entries = [(m.group(2), m.group(1)) for m in ENTRY_RE.finditer(text)]
     if not entries:
         sys.exit(f"{src}: no entry points")
@@ -199,16 +208,16 @@ def build_spirv(name, slangc, out_dir):
             lines.append(f"{entry} {STAGE_NAMES[stage]} - - - - -")   # no resources
     layout = os.path.join(out_dir, name + ".layout")
     content = "\n".join(lines) + "\n"
-    if not os.path.exists(layout) or open(layout).read() != content:
-        open(layout, "w").write(content)
+    if not os.path.exists(layout) or open(layout, encoding="utf-8").read() != content:
+        open(layout, "w", encoding="utf-8", newline="\n").write(content)
     print(f"{name}: {len(entries)} SPIR-V entry points")
 
 
 # --- Metal -------------------------------------------------------------------------------------
 
-def build(name, slangc):
+def build(name, slangc, out_dir):
     src = os.path.join(SHADERS, name + ".slang")
-    text = open(src).read()
+    text = open(src, encoding="utf-8").read()
     entries = [m.group(2) for m in ENTRY_RE.finditer(text)]
     if not entries:
         sys.exit(f"{src}: no entry points")
@@ -224,7 +233,7 @@ def build(name, slangc):
                 sys.exit(f"slangc failed for {name}.{entry}:\n{result.stderr}")
             if result.stderr.strip():
                 print(result.stderr.strip())
-            msl = fix_and_check(open(out).read(), entry, decls)
+            msl = fix_and_check(open(out, encoding="utf-8").read(), entry, decls)
             body = "\n".join(l for l in msl.split("\n")
                              if not l.startswith("#include") and l.strip() != "using namespace metal;")
             parts.append(f"namespace {entry} {{\n{body.strip()}\n}} // namespace {entry}\n")
@@ -233,10 +242,11 @@ def build(name, slangc):
               "#include <metal_stdlib>\n#include <metal_math>\n#include <metal_texture>\n"
               "using namespace metal;\n\n")
     result = header + "\n".join(parts)
-    dest = os.path.join(OUT_DIR, name + ".metal")
-    if not os.path.exists(dest) or open(dest).read() != result:
-        open(dest, "w").write(result)
-        print(f"wrote {os.path.relpath(dest, ROOT)} ({len(entries)} entry points)")
+    os.makedirs(out_dir, exist_ok=True)
+    dest = os.path.join(out_dir, name + ".metal")
+    if not os.path.exists(dest) or open(dest, encoding="utf-8").read() != result:
+        open(dest, "w", encoding="utf-8", newline="\n").write(result)
+        print(f"wrote {dest} ({len(entries)} entry points)")
     else:
         print(f"{name}: up to date")
 
@@ -244,19 +254,17 @@ def build(name, slangc):
 def main():
     slangc = find_slangc()
     args = sys.argv[1:]
-    spirv_dir = None
-    if args[:1] == ["--spirv"]:
-        if len(args) < 2:
-            sys.exit("--spirv needs an output folder")
-        spirv_dir, args = os.path.abspath(args[1]), args[2:]
+    if args[:1] not in (["--metal"], ["--spirv"]) or len(args) < 2:
+        sys.exit("usage: build_shaders.py (--metal OUTDIR | --spirv OUTDIR) [Name ...]")
+    mode, out_dir, args = args[0], os.path.abspath(args[1]), args[2:]
     names = args or sorted(os.path.splitext(os.path.basename(p))[0]
                                    for p in glob.glob(os.path.join(SHADERS, "*.slang"))
                                    if not os.path.basename(p).startswith("_"))
     for name in names:
-        if spirv_dir:
-            build_spirv(name, slangc, spirv_dir)
+        if mode == "--spirv":
+            build_spirv(name, slangc, out_dir)
         else:
-            build(name, slangc)
+            build(name, slangc, out_dir)
 
 
 if __name__ == "__main__":

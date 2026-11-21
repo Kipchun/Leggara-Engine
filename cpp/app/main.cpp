@@ -95,21 +95,23 @@ void drawPanel(Renderer& renderer, WeatherAudio& audio, double gpuMs) {
     ImGui::End();
 }
 
-/// Which GPU backend to use: Metal unless `--vulkan` is given or LEGGARA_GPU=vulkan.
+/// Which GPU backend to use. On macOS: Metal, unless `--vulkan` is given or LEGGARA_GPU=vulkan.
+/// Elsewhere Vulkan is the only one.
 bool wantsVulkan(const std::vector<std::string>& args) {
+#if defined(__APPLE__)
     const char* env = std::getenv("LEGGARA_GPU");
     return std::find(args.begin(), args.end(), "--vulkan") != args.end() || (env && std::string(env) == "vulkan");
+#else
+    (void)args;
+    return true;
+#endif
 }
 
-/// Where the shaders come from: the generated .metal files next to the Swift sources (Metal), or
-/// the SPIR-V the build generates (Vulkan). LEGGARA_SHADER_DIR overrides either.
+/// Where the shaders come from: the Metal or SPIR-V the build generates from Shaders/*.slang
+/// (build/shaders/metal, build/shaders/spirv). LEGGARA_SHADER_DIR overrides it.
 std::string shaderDirectory(gpu::Backend backend) {
     if (const char* dir = std::getenv("LEGGARA_SHADER_DIR")) return dir;
-#if defined(LEGGARA_VULKAN)
-    if (backend == gpu::Backend::Vulkan) return LEGGARA_SPIRV_DIR;
-#endif
-    (void)backend;
-    return LEGGARA_SHADER_DIR;
+    return backend == gpu::Backend::Vulkan ? LEGGARA_SPIRV_DIR : LEGGARA_METAL_SHADER_DIR;
 }
 
 std::unique_ptr<gpu::Device> makeDevice(bool vulkan, const std::vector<std::string>& instanceExtensions) {
@@ -121,8 +123,10 @@ std::unique_ptr<gpu::Device> makeDevice(bool vulkan, const std::vector<std::stri
         throw std::runtime_error("This build has no Vulkan backend (configure with a Vulkan SDK)");
 #endif
     } else {
+#if defined(__APPLE__)
         device = gpu::createMetalDevice();
         if (!device) throw std::runtime_error("Metal is not supported on this machine");
+#endif
     }
     device->setShaderDirectory(shaderDirectory(device->backend()));
     std::printf("GPU: %s\n", device->name().c_str());
@@ -154,9 +158,9 @@ int runWindow(const std::vector<std::string>& args) {
         for (Uint32 i = 0; i < count; i++) instanceExtensions.emplace_back(names[i]);
     }
 #endif
+    SDL_WindowFlags api = vulkan ? SDL_WINDOW_VULKAN : SDL_WINDOW_METAL;
     SDL_Window* window = SDL_CreateWindow("Leggara Engine", 1100, 700,
-                                          (vulkan ? SDL_WINDOW_VULKAN : SDL_WINDOW_METAL) | SDL_WINDOW_RESIZABLE
-                                              | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                                          api | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 1;
@@ -173,8 +177,10 @@ int runWindow(const std::vector<std::string>& args) {
         };
 #endif
     } else {
+#if defined(__APPLE__)
         view = SDL_Metal_CreateView(window);
         source.metalLayer = SDL_Metal_GetLayer(view);
+#endif
     }
     auto surface = device->surface(source, gpu::PixelFormat::BGRA8Unorm);
     int w0 = 0, h0 = 0;
@@ -198,7 +204,9 @@ int runWindow(const std::vector<std::string>& args) {
         ImGui::GetIO().IniFilename = nullptr;   // don't leave imgui.ini files around
         ImGui::StyleColorsDark();
         if (vulkan) ImGui_ImplSDL3_InitForVulkan(window);
+#if defined(__APPLE__)
         else ImGui_ImplSDL3_InitForMetal(window);
+#endif
         gpu::imgui::init(*device, *surface);
 
         std::atomic<double> gpuMs{0};

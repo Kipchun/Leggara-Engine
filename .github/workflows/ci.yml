@@ -1,5 +1,8 @@
 name: CI
 
+# Builds the legacy Swift app (legacy/), the reference the C++ engine was checked against.
+# CI for the C++ engine (macOS, Windows, Linux) comes with port plan phase 5.
+
 on:
   push:
     branches: [main]
@@ -16,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build (debug and release)
+    name: Build legacy Swift app (debug and release)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -29,15 +32,15 @@ jobs:
       - name: Cache build products
         uses: actions/cache@v4
         with:
-          path: .build
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift') }}
+          path: legacy/.build
+          key: spm-${{ runner.os }}-${{ hashFiles('legacy/Package.swift', 'legacy/Sources/**/*.swift') }}
           restore-keys: spm-${{ runner.os }}-
 
       - name: Build (debug)
-        run: swift build
+        run: swift build --package-path legacy
 
       - name: Build (release)
-        run: swift build -c release
+        run: swift build --package-path legacy -c release
 
   shaders:
     # The app compiles its shaders from source at startup, so `swift build` never checks them.
@@ -59,7 +62,7 @@ jobs:
       - name: Compile each shader file
         run: |
           status=0
-          for f in Sources/LeggaraEngine/*.metal; do
+          for f in legacy/Sources/LeggaraEngine/*.metal; do
             echo "::group::$f"
             if xcrun -sdk macosx metal -c "$f" -o "$RUNNER_TEMP/$(basename "$f" .metal).air"; then
               echo "OK"
@@ -85,18 +88,18 @@ jobs:
       - name: Restore build products
         uses: actions/cache@v4
         with:
-          path: .build
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift') }}
+          path: legacy/.build
+          key: spm-${{ runner.os }}-${{ hashFiles('legacy/Package.swift', 'legacy/Sources/**/*.swift') }}
           restore-keys: spm-${{ runner.os }}-
 
       - name: Build
-        run: swift build
+        run: swift build --package-path legacy
 
       - name: Render
         run: |
           mkdir -p snapshots
-          .build/debug/LeggaraEngine --snapshot snapshots/overview.png 1280x800 --weather 0.25
-          .build/debug/LeggaraEngine --snapshot snapshots/sunset.png 1280x800 --weather 0.3 --time 18.85 --camera 3.3,0.08,60,25,-288,283
+          legacy/.build/debug/LeggaraEngine --snapshot snapshots/overview.png 1280x800 --weather 0.25
+          legacy/.build/debug/LeggaraEngine --snapshot snapshots/sunset.png 1280x800 --weather 0.3 --time 18.85 --camera 3.3,0.08,60,25,-288,283
 
       - name: Upload snapshots
         if: always()

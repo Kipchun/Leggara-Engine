@@ -303,8 +303,10 @@ public:
     virtual void* native() = 0;
 };
 
+#if defined(__APPLE__)
 /// The Metal device (macOS). Returns nullptr if there is no GPU.
 std::unique_ptr<Device> createMetalDevice();
+#endif
 
 /// The Vulkan device (1.3 or newer). `instanceExtensions` are what the window system needs
 /// (SDL_Vulkan_GetInstanceExtensions; empty for snapshots). Validation layers are on unless
