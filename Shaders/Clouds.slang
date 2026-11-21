@@ -1,28 +1,24 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "_Common.slang"
 
-// --- Sky lookup (shared with Sky.metal): radiance of the sky in a direction, from the sky view table.
-constexpr sampler skySampler(filter::linear, s_address::repeat, t_address::clamp_to_edge);
-
-static float3 sampleSky(float3 dir, float3 sunDir, texture2d<float> skyView) {
+// --- Sky lookup (shared with Sky.slang): radiance of the sky in a direction, from the sky view table.
+float3 sampleSky(float3 dir, float3 sunDir, Texture2D<float4> skyView) {
     float lat = asin(clamp(dir.y, -1.0f, 1.0f));
     float az = atan2(dir.z, dir.x);   // absolute compass direction (sun and moon both light the table)
     float v = 0.5f + 0.5f * sign(lat) * sqrt(abs(lat) / (0.5f * M_PI_F));
-    return skyView.sample(skySampler, float2(az / (2.0f * M_PI_F), v)).rgb;
+    return skyView.SampleLevel(skySampler, float2(az / (2.0f * M_PI_F), v), 0.0f).rgb;
 }
 
 // Colors are picked as they look on screen (sRGB); lighting needs them in linear light.
-static float3 srgbToLinear(float3 c) { return pow(c, 2.2f); }
+float3 srgbToLinear(float3 c) { return pow(c, 2.2f); }
 
 // --- Terrain shadow lookup (built once by terrain_lighting in Terrain.metal).
 // r: shadow height, g: distance to the shadow caster, b: ambient occlusion.
-constexpr sampler terrainLightingSampler(filter::linear, address::clamp_to_edge);
 
 // How much the terrain lets the sun reach point p (ground or air): 0 in a mountain's shadow, 1 in sun.
-static float terrainSunVisibility(float3 p, float halfSize, float cell, texture2d<float> lighting) {
-    float2 uv = ((p.xz + halfSize) / cell + 0.5f) / float(lighting.get_width());
+float terrainSunVisibility(float3 p, float halfSize, float cell, Texture2D<float4> lighting) {
+    float2 uv = ((p.xz + halfSize) / cell + 0.5f) / float(textureSize(lighting).x);
     if (any(uv < 0.0f) || any(uv > 1.0f)) return 1.0f;
-    float2 sh = lighting.sample(terrainLightingSampler, uv).rg;
+    float2 sh = lighting.SampleLevel(linearClamp, uv, 0.0f).rg;
     float penumbra = 1.0f + sh.y * 0.03f;   // softer the further away the mountain casting it is
     return saturate((p.y - sh.x) / penumbra + 0.5f);
 }
@@ -39,11 +35,22 @@ struct CloudUniforms {
     float4 terrain;          // x: terrain half size, y: meters per cell, z: haze scattering for light shafts, w: frame index
 };
 
+ConstantBuffer<CloudUniforms> uniforms : register(b0);
+WTexture3D<float4> noiseOut : register(u0);        // noise bake
+WTexture2D<float4> shadowOut : register(u0);       // cloud shadow map
+Texture3D<float4> noise : register(t0);            // cloud pass
+Texture3D<float4> shadowNoise : register(t1);      // cloud shadow map pass
+Texture2D<float> sceneDepth : register(t1);
+Texture2D<float4> cloudShadow : register(t2);
+Texture2D<float4> skyView : register(t3);
+Texture2D<float4> terrainLighting : register(t4);
+Texture2D<float4> clouds : register(t0);           // composite
+
 // ===========================================================================
 // Tileable 3D noise, baked once into a 128³ texture at startup
 // ===========================================================================
 
-static uint3 pcg3d(uint3 v) {
+uint3 pcg3d(uint3 v) {
     v = v * 1664525u + 1013904223u;
     v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
     v ^= v >> 16u;
@@ -51,35 +58,35 @@ static uint3 pcg3d(uint3 v) {
     return v;
 }
 
-static float3 hash33(int3 c) {
-    return float3(pcg3d(as_type<uint3>(c))) * (1.0f / 4294967295.0f);
+float3 hash33(int3 c) {
+    return float3(pcg3d(asuint(c))) * (1.0f / 4294967295.0f);
 }
 
-static int3 wrapCell(int3 c, int period) {
+int3 wrapCell(int3 c, int period) {
     return ((c % period) + period) % period;
 }
 
-static float cornerDot(int3 cell, int3 offset, float3 f, int period) {
+float cornerDot(int3 cell, int3 offset, float3 f, int period) {
     float3 g = normalize(hash33(wrapCell(cell + offset, period)) * 2.0f - 1.0f + 1e-6f);
     return dot(g, f - float3(offset));
 }
 
 // Gradient noise that repeats every `period` units.
-static float periodicGradientNoise(float3 p, int period) {
+float periodicGradientNoise(float3 p, int period) {
     float3 i = floor(p);
     float3 f = p - i;
     float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
     int3 c = int3(i);
-    float x00 = mix(cornerDot(c, int3(0,0,0), f, period), cornerDot(c, int3(1,0,0), f, period), u.x);
-    float x10 = mix(cornerDot(c, int3(0,1,0), f, period), cornerDot(c, int3(1,1,0), f, period), u.x);
-    float x01 = mix(cornerDot(c, int3(0,0,1), f, period), cornerDot(c, int3(1,0,1), f, period), u.x);
-    float x11 = mix(cornerDot(c, int3(0,1,1), f, period), cornerDot(c, int3(1,1,1), f, period), u.x);
-    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+    float x00 = lerp(cornerDot(c, int3(0,0,0), f, period), cornerDot(c, int3(1,0,0), f, period), u.x);
+    float x10 = lerp(cornerDot(c, int3(0,1,0), f, period), cornerDot(c, int3(1,1,0), f, period), u.x);
+    float x01 = lerp(cornerDot(c, int3(0,0,1), f, period), cornerDot(c, int3(1,0,1), f, period), u.x);
+    float x11 = lerp(cornerDot(c, int3(0,1,1), f, period), cornerDot(c, int3(1,1,1), f, period), u.x);
+    return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z);
 }
 
 // Inverted cellular (Worley) noise: 1 at feature points, falling off between them.
 // Gives the round, billowy look of cumulus clouds.
-static float periodicWorley(float3 p, int period) {
+float periodicWorley(float3 p, int period) {
     float3 i = floor(p);
     float3 f = p - i;
     int3 c = int3(i);
@@ -94,16 +101,17 @@ static float periodicWorley(float3 p, int period) {
     return 1.0f - minDist;
 }
 
-static float worleyFbm(float3 uvw, int period) {
+float worleyFbm(float3 uvw, int period) {
     return periodicWorley(uvw * period, period) * 0.625f
          + periodicWorley(uvw * period * 2, period * 2) * 0.25f
          + periodicWorley(uvw * period * 4, period * 4) * 0.125f;
 }
 
 // R: "Perlin-Worley" base shape. G: higher-frequency Worley detail for eroding edges.
-kernel void generate_cloud_noise(texture3d<float, access::write> out [[texture(0)]],
-                                 uint3 gid [[thread_position_in_grid]]) {
-    uint size = out.get_width();
+[shader("compute")] [numthreads(8, 8, 4)]
+void generate_cloud_noise(uint3 gid : SV_DispatchThreadID) {
+    uint size, sizeY, sizeZ;
+    noiseOut.GetDimensions(size, sizeY, sizeZ);
     if (any(gid >= size)) return;
     float3 uvw = (float3(gid) + 0.5f) / float(size);
 
@@ -120,24 +128,21 @@ kernel void generate_cloud_noise(texture3d<float, access::write> out [[texture(0
     float shape = worley + perlin * (1.0f - worley);   // remap(perlin, 0, 1, worley, 1)
     float detail = worleyFbm(uvw, 8);
 
-    out.write(float4(shape, detail, 0.0f, 1.0f), gid);
+    noiseOut.Store(gid, float4(shape, detail, 0.0f, 1.0f));
 }
 
 // ===========================================================================
 // Ray marching
 // ===========================================================================
 
-constexpr sampler noiseSampler(filter::linear, address::repeat);
-constexpr sampler shadowSampler(filter::linear, address::clamp_to_edge);
+static const float cloudExtinction = 0.05f;   // per meter at density 1, before the weather scale
 
-constant float cloudExtinction = 0.05f;   // per meter at density 1, before the weather scale
-
-static float remapClamped(float x, float a, float b) {
+float remapClamped(float x, float a, float b) {
     return saturate((x - a) / (b - a));
 }
 
 // `withDetail: false` skips the edge erosion; used for the light march, where fine detail barely shows.
-static float cloudDensity(float3 p, constant CloudUniforms &u, texture3d<float> noise, bool withDetail = true) {
+float cloudDensity(float3 p, CloudUniforms u, Texture3D<float4> noise, bool withDetail = true) {
     float bottom = u.layer.x, top = u.layer.y, coverage = u.layer.z, time = u.layer.w;
     float h = saturate((p.y - bottom) / (top - bottom));
 
@@ -145,23 +150,24 @@ static float cloudDensity(float3 p, constant CloudUniforms &u, texture3d<float> 
     float heightShape = smoothstep(0.0f, 0.1f, h) * (1.0f - smoothstep(0.35f, 1.0f, h));
 
     float3 q = p + float3(14.0f, 0.0f, 6.0f) * time;   // wind, in m/s
-    float shape = noise.sample(noiseSampler, q * float3(1.0f / 2400.0f, 1.0f / 1200.0f, 1.0f / 2400.0f)).r;
+    float shape = noise.SampleLevel(linearRepeat, q * float3(1.0f / 2400.0f, 1.0f / 1200.0f, 1.0f / 2400.0f), 0.0f).r;
     shape = remapClamped(shape, 0.62f, 0.95f);   // stretch the baked noise's typical range to 0...1
     float base = remapClamped(shape * heightShape, 1.0f - coverage, 1.0f);
     if (base <= 0.0f || !withDetail) return base;
 
-    float detail = noise.sample(noiseSampler, q * (1.0f / 420.0f) + float3(0.31f, 0.17f, 0.73f)).g;
+    float detail = noise.SampleLevel(linearRepeat, q * (1.0f / 420.0f) + float3(0.31f, 0.17f, 0.73f), 0.0f).g;
     float erosion = detail * 0.45f;
     return remapClamped(base, erosion, 1.0f);
 }
 
-static float henyeyGreenstein(float cosTheta, float g) {
+float henyeyGreenstein(float cosTheta, float g) {
     float g2 = g * g;
     return (1.0f - g2) / (4.0f * M_PI_F * pow(1.0f + g2 - 2.0f * g * cosTheta, 1.5f));
 }
 
 // Ray/horizontal-slab intersection. Returns false if the ray misses the slab.
-static bool intersectSlab(float3 cam, float3 dir, float lo, float hi, thread float &tEnter, thread float &tExit) {
+bool intersectSlab(float3 cam, float3 dir, float lo, float hi, out float tEnter, out float tExit) {
+    tEnter = 0.0f; tExit = 0.0f;
     if (abs(dir.y) < 1e-4f) {
         if (cam.y < lo || cam.y > hi) return false;
         tEnter = 0.0f; tExit = INFINITY;
@@ -179,8 +185,8 @@ struct MarchResult {
     float transmittance;   // how much of what is behind shows through
 };
 
-static MarchResult marchClouds(float3 cam, float3 dir, float tEnter, float tExit, float jitter,
-                               constant CloudUniforms &u, texture3d<float> noise,
+MarchResult marchClouds(float3 cam, float3 dir, float tEnter, float tExit, float jitter,
+                               CloudUniforms u, Texture3D<float4> noise,
                                float3 skyUp, float3 skyHorizon) {
     const int steps = 44;           // TAA averages the noise from the per-frame offsets
     const int lightSteps = 5;
@@ -195,7 +201,7 @@ static MarchResult marchClouds(float3 cam, float3 dir, float tEnter, float tExit
     float3 L = normalize(u.sunDirection.xyz);
     float cosTheta = dot(dir, L);
     // Strong forward scattering (silver lining towards the sun) plus a little back scattering.
-    float phase = mix(henyeyGreenstein(cosTheta, 0.6f), henyeyGreenstein(cosTheta, -0.25f), 0.35f);
+    float phase = lerp(henyeyGreenstein(cosTheta, 0.6f), henyeyGreenstein(cosTheta, -0.25f), 0.35f);
 
     MarchResult r = { float3(0.0f), 1.0f };
     for (int i = 0; i < steps; i++) {
@@ -216,7 +222,7 @@ static MarchResult marchClouds(float3 cam, float3 dir, float tEnter, float tExit
 
             float h = saturate((p.y - bottom) / (top - bottom));
             // Sky light: darker underneath (lit by the horizon), brighter on top (lit by the sky above).
-            float3 ambient = mix(skyHorizon * 0.5f, skyUp, h) * 1.2f;
+            float3 ambient = lerp(skyHorizon * 0.5f, skyUp, h) * 1.2f;
             // Sunlight × phase, doubled as a stand-in for light scattered many times inside the cloud.
             float3 luminance = (u.sunColor.rgb * sunT * phase * 2.0f + ambient) * brightness;
 
@@ -238,9 +244,9 @@ static MarchResult marchClouds(float3 cam, float3 dir, float tEnter, float tExit
 //    already says how much cloud is above each spot).
 //  - Light shafts: haze lit by the sun wherever neither clouds nor mountains block it, so
 //    looking towards the sun shows beams through gaps in the clouds and past the peaks.
-static MarchResult marchLowerAir(float3 cam, float3 dir, float tEnter, float tExit, float jitter,
-                                 constant CloudUniforms &u, texture2d<float> cloudShadow,
-                                 texture2d<float> terrainLighting, float3 skyHorizon) {
+MarchResult marchLowerAir(float3 cam, float3 dir, float tEnter, float tExit, float jitter,
+                                 CloudUniforms u, Texture2D<float4> cloudShadow,
+                                 Texture2D<float4> terrainLighting, float3 skyHorizon) {
     float rain = u.weather.x;
     float halfExtent = u.sunColor.w;
     float3 L = normalize(u.sunDirection.xyz);
@@ -251,7 +257,7 @@ static MarchResult marchLowerAir(float3 cam, float3 dir, float tEnter, float tEx
     // since most of the screen usually looks away from the sun).
     float shaftWeight = smoothstep(0.03f, 0.06f, shaftPhase);
     bool shafts = shaftWeight > 0.0f;
-    if (!shafts && rain <= 0.0f) return MarchResult{ float3(0.0f), 1.0f };
+    if (!shafts && rain <= 0.0f) { MarchResult none = { float3(0.0f), 1.0f }; return none; }
     float3 shaftLight = u.sunColor.rgb * shaftPhase * shaftWeight * u.terrain.z * u.weather.y;
     int steps = shafts ? 10 : 8;    // few steps: TAA averages the noise; rain alone needs fewer
 
@@ -263,7 +269,7 @@ static MarchResult marchLowerAir(float3 cam, float3 dir, float tEnter, float tEx
         if (shafts) {
             // Sunlight at p: through the clouds (shadow map, following the sun ray to y = 0) and past the terrain.
             float2 sunUV = (p.xz - L.xz * (p.y / L.y)) / (2.0f * halfExtent) + 0.5f;
-            float sun = cloudShadow.sample(shadowSampler, sunUV).r
+            float sun = cloudShadow.SampleLevel(linearClamp, sunUV, 0.0f).r
                       * terrainSunVisibility(p, u.terrain.x, u.terrain.y, terrainLighting);
             float haze = exp(-max(p.y, 0.0f) / 400.0f);   // denser near the ground
             r.light += r.transmittance * shaftLight * sun * haze * dt;
@@ -273,7 +279,7 @@ static MarchResult marchLowerAir(float3 cam, float3 dir, float tEnter, float tEx
             // Shadow map lookup for the cloud-base point above p.
             float2 uv = (p.xz - L.xz * (u.layer.x / L.y)) / (2.0f * halfExtent) + 0.5f;
             if (all(uv >= 0.0f) && all(uv <= 1.0f)) {   // no rain outside the mapped area
-                float cloudAbove = 1.0f - cloudShadow.sample(shadowSampler, uv).r;
+                float cloudAbove = 1.0f - cloudShadow.SampleLevel(linearClamp, uv, 0.0f).r;
                 float density = rain * smoothstep(0.3f, 0.9f, cloudAbove);
                 float stepT = exp(-density * 0.003f * dt);
                 r.light += r.transmittance * rainColor * (1.0f - stepT);
@@ -285,49 +291,46 @@ static MarchResult marchLowerAir(float3 cam, float3 dir, float tEnter, float tEx
 }
 
 struct FullscreenOut {
-    float4 position [[position]];
+    float4 position : SV_Position;
     float2 uv;   // 0...1, top-left origin
 };
 
 // One triangle that covers the whole screen.
-vertex FullscreenOut fullscreen_vertex(uint vid [[vertex_id]]) {
+[shader("vertex")]
+FullscreenOut fullscreen_vertex(uint vid : SV_VertexID) {
     float2 p = float2((vid << 1) & 2, vid & 2);
-    FullscreenOut out;
-    out.position = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
-    out.uv = float2(p.x, 1.0f - p.y);
-    return out;
+    FullscreenOut o;
+    o.position = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+    o.uv = float2(p.x, 1.0f - p.y);
+    return o;
 }
 
 // Output: rgb = in-scattered light, a = transmittance (how much of the scene behind shows through).
-fragment float4 clouds_fragment(FullscreenOut in [[stage_in]],
-                                constant CloudUniforms &u [[buffer(0)]],
-                                texture3d<float> noise [[texture(0)]],
-                                depth2d<float, access::read> sceneDepth [[texture(1)]],
-                                texture2d<float> cloudShadow [[texture(2)]],
-                                texture2d<float> skyView [[texture(3)]],
-                                texture2d<float> terrainLighting [[texture(4)]]) {
+[shader("fragment")]
+float4 clouds_fragment(FullscreenOut i) : SV_Target {
+    CloudUniforms u = uniforms;
     const float maxMarch = 3500.0f;
 
-    float2 pixel = in.position.xy;
+    float2 pixel = i.position.xy;
     float2 uv = pixel / u.targetInfo.xy;
     float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
     float3 cam = u.cameraPosition.xyz;
 
-    float4 farPoint = u.invViewProjection * float4(ndc, 1.0f, 1.0f);
+    float4 farPoint = mul(u.invViewProjection, float4(ndc, 1.0f, 1.0f));
     float3 dir = normalize(farPoint.xyz / farPoint.w - cam);
 
     // Distance to whatever opaque geometry is in this pixel, so terrain hides clouds behind it.
-    uint2 dp = min(uint2(pixel * u.targetInfo.zw), uint2(sceneDepth.get_width() - 1, sceneDepth.get_height() - 1));
-    float depth = sceneDepth.read(dp);
+    uint2 dp = min(uint2(pixel * u.targetInfo.zw), textureSize(sceneDepth) - 1u);
+    float depth = sceneDepth[dp];
     float sceneDist = INFINITY;
     if (depth < 1.0f) {
-        float4 w = u.invViewProjection * float4(ndc, depth, 1.0f);
+        float4 w = mul(u.invViewProjection, float4(ndc, depth, 1.0f));
         sceneDist = distance(w.xyz / w.w, cam);
     }
 
     // Per-pixel offset (interleaved gradient noise) turns banding into fine grain.
     // The offset also changes every frame (golden-ratio step), so TAA averages it out.
-    float jitter = fract(52.9829189f * fract(dot(pixel, float2(0.06711056f, 0.00583715f))) + u.terrain.w * 0.618034f);
+    float jitter = frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))) + u.terrain.w * 0.618034f);
     float hazeDensity = u.flashPosition.w;
     float3 Lsun = normalize(u.sunDirection.xyz);
     float3 skyUp = sampleSky(float3(0, 1, 0), Lsun, skyView);
@@ -342,7 +345,7 @@ fragment float4 clouds_fragment(FullscreenOut in [[stage_in]],
             clouds = marchClouds(cam, dir, tEnter, tExit, jitter, u, noise, skyUp, skyHorizon);
             // Distant clouds fade into the sky, like the terrain does.
             float haze = 1.0f - exp(-tEnter * hazeDensity);
-            clouds.light = mix(clouds.light, sky * (1.0f - clouds.transmittance), haze);
+            clouds.light = lerp(clouds.light, sky * (1.0f - clouds.transmittance), haze);
         }
     }
 
@@ -365,13 +368,13 @@ fragment float4 clouds_fragment(FullscreenOut in [[stage_in]],
 // Every point on the line towards the sun shares the same shadow, so the map is indexed by
 // where that line crosses y = 0. Texel (u, v) covers world XZ = (uv * 2 - 1) * halfExtent.
 // Stores sunlight transmittance: 1 = full sun, 0 = fully shadowed.
-kernel void cloud_shadow_map(texture2d<float, access::write> out [[texture(0)]],
-                             texture3d<float> noise [[texture(1)]],
-                             constant CloudUniforms &u [[buffer(0)]],
-                             uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+[shader("compute")] [numthreads(16, 16, 1)]
+void cloud_shadow_map(uint2 gid : SV_DispatchThreadID) {
+    CloudUniforms u = uniforms;
+    uint2 size = textureSize(shadowOut);
+    if (gid.x >= size.x || gid.y >= size.y) return;
     float halfExtent = u.sunColor.w;
-    float2 uv = (float2(gid) + 0.5f) / float2(out.get_width(), out.get_height());
+    float2 uv = (float2(gid) + 0.5f) / float2(size);
     float2 xz = (uv * 2.0f - 1.0f) * halfExtent;
 
     float3 L = normalize(u.sunDirection.xyz);
@@ -384,15 +387,14 @@ kernel void cloud_shadow_map(texture2d<float, access::write> out [[texture(0)]],
     float opticalDepth = 0.0f;
     for (int i = 0; i < steps; i++) {
         float3 p = origin + L * (tEnter + (float(i) + 0.5f) * dt);
-        opticalDepth += cloudDensity(p, u, noise) * dt;
+        opticalDepth += cloudDensity(p, u, shadowNoise) * dt;
     }
-    out.write(float4(exp(-cloudExtinction * u.weather.z * opticalDepth)), gid);
+    shadowOut.Store(gid, float4(exp(-cloudExtinction * u.weather.z * opticalDepth)));
 }
 
 // Upsamples the half-resolution cloud image over the scene.
 // Blending is set up as: result = cloud.rgb + scene.rgb * cloud.a
-fragment float4 composite_fragment(FullscreenOut in [[stage_in]],
-                                   texture2d<float> clouds [[texture(0)]]) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    return clouds.sample(s, in.uv);
+[shader("fragment")]
+float4 composite_fragment(FullscreenOut i) : SV_Target {
+    return clouds.SampleLevel(linearClamp, i.uv, 0.0f);
 }

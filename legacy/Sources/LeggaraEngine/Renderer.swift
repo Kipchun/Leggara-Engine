@@ -225,6 +225,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     let weather = Weather()
     private let startTime = CACurrentMediaTime()
     private var lastTime = CACurrentMediaTime()
+    /// Snapshot mode with `LEGGARA_FIXED_CLOCK=1`: the frame clock (seconds), advanced by 1/60 s
+    /// per frame from a fixed start, so identical runs give identical images.
+    private var fixedClock: Double? = nil
 
     // Terrain
     private let terrainPipeline: MTLRenderPipelineState
@@ -366,8 +369,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                           color: MTLPixelFormat, depth: MTLPixelFormat = .invalid,
                           blend: ((MTLRenderPipelineColorAttachmentDescriptor) -> Void)? = nil) throws -> MTLRenderPipelineState {
                 let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = library.makeFunction(name: vertex)
-                desc.fragmentFunction = library.makeFunction(name: fragment)
+                desc.vertexFunction = library.entryPoint(vertex)
+                desc.fragmentFunction = library.entryPoint(fragment)
                 desc.colorAttachments[0].pixelFormat = color
                 desc.depthAttachmentPixelFormat = depth
                 if let blend, let attachment = desc.colorAttachments[0] {
@@ -393,8 +396,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             // TAA writes two targets at once: the new history and the image to display.
             let taaDesc = MTLRenderPipelineDescriptor()
-            taaDesc.vertexFunction = postLibrary.makeFunction(name: "post_vertex")
-            taaDesc.fragmentFunction = postLibrary.makeFunction(name: "taa_fragment")
+            taaDesc.vertexFunction = postLibrary.entryPoint("post_vertex")
+            taaDesc.fragmentFunction = postLibrary.entryPoint("taa_fragment")
             taaDesc.colorAttachments[0].pixelFormat = hdr
             taaDesc.colorAttachments[1].pixelFormat = hdr
             taaPipeline = try device.makeRenderPipelineState(descriptor: taaDesc)
@@ -418,15 +421,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             // Depth-only versions for the shadow map (same vertex shaders, the sun's view instead of the camera's).
             func depthOnly(_ vertex: String) throws -> MTLRenderPipelineState {
                 let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vegetationLibrary.makeFunction(name: vertex)
+                desc.vertexFunction = vegetationLibrary.entryPoint(vertex)
                 desc.depthAttachmentPixelFormat = .depth32Float
                 return try device.makeRenderPipelineState(descriptor: desc)
             }
             if meshes != nil {
                 // Mesh trees need a fragment stage in the shadow pass too, for the leaf cut-outs.
                 let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vegetationLibrary.makeFunction(name: "tree_mesh_vertex")
-                desc.fragmentFunction = vegetationLibrary.makeFunction(name: "tree_mesh_shadow_fragment")
+                desc.vertexFunction = vegetationLibrary.entryPoint("tree_mesh_vertex")
+                desc.fragmentFunction = vegetationLibrary.entryPoint("tree_mesh_shadow_fragment")
                 desc.depthAttachmentPixelFormat = .depth32Float
                 treeShadowPipeline = try device.makeRenderPipelineState(descriptor: desc)
             } else {
@@ -434,8 +437,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             if grassModels != nil {
                 let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vegetationLibrary.makeFunction(name: "grass_mesh_vertex")
-                desc.fragmentFunction = vegetationLibrary.makeFunction(name: "grass_mesh_shadow_fragment")
+                desc.vertexFunction = vegetationLibrary.entryPoint("grass_mesh_vertex")
+                desc.fragmentFunction = vegetationLibrary.entryPoint("grass_mesh_shadow_fragment")
                 desc.depthAttachmentPixelFormat = .depth32Float
                 grassShadowPipeline = try device.makeRenderPipelineState(descriptor: desc)
             } else {
@@ -460,7 +463,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
 
             func compute(_ library: MTLLibrary, _ name: String) throws -> MTLComputePipelineState {
-                guard let fn = library.makeFunction(name: name) else {
+                guard let fn = library.entryPoint(name) else {
                     throw NSError(domain: "Renderer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing \(name)"])
                 }
                 return try device.makeComputePipelineState(function: fn)
@@ -612,7 +615,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.storageMode = .private
         guard let texture = device.makeTexture(descriptor: desc),
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = cmd.computeEncoder() else { return nil }
 
         var layout = SIMD2<Float>(TerrainConfig.metersPerCell, TerrainConfig.sizeMeters / 2)
         enc.setComputePipelineState(pipeline)
@@ -650,7 +653,7 @@ final class Renderer: NSObject, MTKViewDelegate {
               let dist = device.makeTexture(descriptor: distDesc),
               let out = device.makeTexture(descriptor: outDesc),
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = cmd.computeEncoder() else { return nil }
 
         let grid = MTLSize(width: n, height: n, depth: 1)
         let group = MTLSize(width: 16, height: 16, depth: 1)
@@ -737,7 +740,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var maxTrees = UInt32(VegetationConfig.maxTrees / types)   // per type
         var typeCount = UInt32(types)
         let n = Int(TerrainConfig.sizeMeters / 4.5)
-        guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return }
+        guard let cmd = queue.makeCommandBuffer(), let enc = cmd.computeEncoder() else { return }
         enc.setComputePipelineState(pipeline)
         enc.setBytes(&u, length: MemoryLayout<VegetationUniforms>.stride, index: 0)
         enc.setBuffer(trees, offset: 0, index: 1)
@@ -776,7 +779,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let albedo = device.makeTexture(descriptor: desc),
               let surface = device.makeTexture(descriptor: desc),
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = cmd.computeEncoder() else { return nil }
         enc.setComputePipelineState(pipeline)
         enc.setTexture(albedo, index: 0)
         enc.setTexture(surface, index: 1)
@@ -803,7 +806,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.storageMode = .private
         guard let texture = device.makeTexture(descriptor: desc),
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = cmd.computeEncoder() else { return nil }
         var sun = SIMD4<Float>(light, TerrainConfig.metersPerCell)
         var job = SIMD4<UInt32>(0, 1, 0, 0)   // all rows, with ambient occlusion
         enc.setComputePipelineState(pipeline)
@@ -827,7 +830,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.storageMode = .private
         guard let texture = device.makeTexture(descriptor: desc),
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = cmd.computeEncoder() else { return nil }
         enc.setComputePipelineState(pipeline)
         enc.setTexture(texture, index: 0)
         enc.dispatchThreads(MTLSize(width: 256, height: 64, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
@@ -849,7 +852,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.storageMode = .private
         guard let texture = device.makeTexture(descriptor: desc),
               let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = cmd.computeEncoder() else { return nil }
         enc.setComputePipelineState(pipeline)
         enc.setTexture(texture, index: 0)
         enc.dispatchThreads(MTLSize(width: n, height: n, depth: n),
@@ -1058,7 +1061,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.colorAttachments[0].texture = target
             d.colorAttachments[0].loadAction = load ? .load : .dontCare
             d.colorAttachments[0].storeAction = .store
-            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: d) else { return }
+            guard let enc = commandBuffer.renderEncoder(descriptor: d) else { return }
             var params = BloomParams(source: [first ? 1 : 0, 1, 1 / Float(src.width), 1 / Float(src.height)],
                                      target: [1 / Float(target.width), 1 / Float(target.height), 0, 0])
             enc.setRenderPipelineState(pipeline)
@@ -1099,7 +1102,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// 5. TAA (temporal anti-aliasing), 6. rain streaks, 7. average brightness for auto-exposure,
     /// 8. tone mapping to the screen.
     private func encodeFrame(_ commandBuffer: MTLCommandBuffer, color: MTLTexture) {
-        let now = CACurrentMediaTime()
+        let now = fixedClock ?? CACurrentMediaTime()
         let dt = min(Float(now - lastTime), 0.1)
         lastTime = now
         let time = Float(now - startTime)
@@ -1181,7 +1184,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // 0. Sky view table (sky radiance in every direction), cloud shadow map, grass placement,
         //    and (when the light has moved) a slice of the mountain-shadow re-bake
-        guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let computeEncoder = commandBuffer.computeEncoder() else { return }
         rebakeTerrainLighting(computeEncoder)
         computeEncoder.setComputePipelineState(skyViewPipeline)
         computeEncoder.setTexture(skyViewLUT, index: 0)
@@ -1244,7 +1247,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let resetBlit = commandBuffer.makeBlitCommandEncoder() else { return }
         resetBlit.copy(from: treeArgsZero, sourceOffset: 0, to: culledTreeArgs, destinationOffset: 0, size: treeArgsZero.length)
         resetBlit.endEncoding()
-        guard let cullEncoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let cullEncoder = commandBuffer.computeEncoder() else { return }
         var cullViews = [viewProjection, matrices[0], matrices[1], matrices[2]]
         var cullInfo = SIMD4<UInt32>(UInt32(treeCapacity), UInt32(treeTypes), UInt32(Renderer.treeViews), treeMeshes != nil ? 1 : 0)
         cullEncoder.setComputePipelineState(treeCullPipeline)
@@ -1265,7 +1268,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             pass.depthAttachment.loadAction = .clear
             pass.depthAttachment.clearDepth = 1
             pass.depthAttachment.storeAction = .store
-            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+            guard let enc = commandBuffer.renderEncoder(descriptor: pass) else { return }
             var sunView = vegetation
             sunView.viewProjection = matrix
             enc.setDepthStencilState(depthState)
@@ -1299,7 +1302,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         scenePass.depthAttachment.loadAction = .clear
         scenePass.depthAttachment.clearDepth = 1
         scenePass.depthAttachment.storeAction = .store
-        guard let sceneEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: scenePass) else { return }
+        guard let sceneEncoder = commandBuffer.renderEncoder(descriptor: scenePass) else { return }
 
         sceneEncoder.setDepthStencilState(skyDepthState)
         sceneEncoder.setRenderPipelineState(skyPipeline)
@@ -1377,7 +1380,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         waterPass.colorAttachments[0].texture = hdrTarget
         waterPass.colorAttachments[0].loadAction = .dontCare
         waterPass.colorAttachments[0].storeAction = .store
-        guard let waterEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: waterPass) else { return }
+        guard let waterEncoder = commandBuffer.renderEncoder(descriptor: waterPass) else { return }
         waterEncoder.setRenderPipelineState(waterPipeline)
         waterEncoder.setFragmentBytes(&water, length: MemoryLayout<WaterUniforms>.stride, index: 0)
         waterEncoder.setFragmentTexture(sceneColorTarget, index: 0)
@@ -1401,7 +1404,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             cloudPass.colorAttachments[0].texture = cloudTarget
             cloudPass.colorAttachments[0].loadAction = .dontCare
             cloudPass.colorAttachments[0].storeAction = .store
-            guard let cloudEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: cloudPass) else { return }
+            guard let cloudEncoder = commandBuffer.renderEncoder(descriptor: cloudPass) else { return }
             cloudEncoder.setRenderPipelineState(cloudPipeline)
             cloudEncoder.setFragmentBytes(&clouds, length: MemoryLayout<CloudUniforms>.stride, index: 0)
             cloudEncoder.setFragmentTexture(cloudNoise, index: 0)
@@ -1420,7 +1423,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             compPass.depthAttachment.texture = depth
             compPass.depthAttachment.loadAction = .load
             compPass.depthAttachment.storeAction = .dontCare
-            guard let compEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: compPass) else { return }
+            guard let compEncoder = commandBuffer.renderEncoder(descriptor: compPass) else { return }
             compEncoder.setRenderPipelineState(compositePipeline)
             compEncoder.setFragmentTexture(cloudTarget, index: 0)
             compEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -1443,7 +1446,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         taaPass.colorAttachments[1].texture = displayTarget
         taaPass.colorAttachments[1].loadAction = .dontCare
         taaPass.colorAttachments[1].storeAction = .store
-        guard let taaEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: taaPass) else { return }
+        guard let taaEncoder = commandBuffer.renderEncoder(descriptor: taaPass) else { return }
         taaEncoder.setRenderPipelineState(taaPipeline)
         taaEncoder.setFragmentTexture(hdrTarget, index: 0)
         taaEncoder.setFragmentTexture(historyRead, index: 1)
@@ -1462,7 +1465,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             rainPass.colorAttachments[0].texture = displayTarget
             rainPass.colorAttachments[0].loadAction = .load
             rainPass.colorAttachments[0].storeAction = .store
-            guard let rainEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: rainPass) else { return }
+            guard let rainEncoder = commandBuffer.renderEncoder(descriptor: rainPass) else { return }
             rainEncoder.setRenderPipelineState(rainPipeline)
             rainEncoder.setVertexBytes(&weatherUniforms, length: MemoryLayout<WeatherUniforms>.stride, index: 0)
             rainEncoder.setFragmentBytes(&weatherUniforms, length: MemoryLayout<WeatherUniforms>.stride, index: 0)
@@ -1471,7 +1474,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         // 7. Average brightness for next frame's exposure
-        guard let lumEncoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let lumEncoder = commandBuffer.computeEncoder() else { return }
         lumEncoder.setComputePipelineState(luminancePipeline)
         lumEncoder.setTexture(displayTarget, index: 0)
         lumEncoder.setBuffer(luminanceBuffer, offset: 0, index: 0)
@@ -1489,7 +1492,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         postPass.colorAttachments[0].texture = color
         postPass.colorAttachments[0].loadAction = .dontCare
         postPass.colorAttachments[0].storeAction = .store
-        guard let postEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: postPass) else { return }
+        guard let postEncoder = commandBuffer.renderEncoder(descriptor: postPass) else { return }
         postEncoder.setRenderPipelineState(tonemapPipeline)
         postEncoder.setFragmentTexture(displayTarget, index: 0)
         postEncoder.setFragmentTexture(bloomMips.first ?? displayTarget, index: 1)
@@ -1529,8 +1532,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         var times: [Double] = []
         // `LEGGARA_SNAPSHOT_SPIN=radians` turns the camera a little every frame (to check TAA ghosting).
         let spin = ProcessInfo.processInfo.environment["LEGGARA_SNAPSHOT_SPIN"].flatMap(Float.init) ?? 0
+        let fixed = ProcessInfo.processInfo.environment["LEGGARA_FIXED_CLOCK"] == "1"
+        if fixed { lastTime = startTime + 100; fixedClock = lastTime }
         for _ in 0..<16 {
             camera.yaw += spin
+            if fixed { fixedClock! += 1.0 / 60.0 }
             guard let cmd = commandQueue.makeCommandBuffer() else { return nil }
             encodeFrame(cmd, color: color)
             cmd.commit()

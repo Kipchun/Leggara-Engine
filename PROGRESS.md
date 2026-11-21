@@ -1,9 +1,15 @@
 # Leggara Engine: Progress
 
-A real-time landscape renderer for macOS in Swift + Metal. This file tracks what's built, how it
-performs, what's still rough, and what's planned next.
+A real-time landscape renderer in C++ with Metal and Vulkan backends. This file tracks what's
+built, how it performs, what's still rough, and what's planned next.
 
-_Last updated: 19 November 2026_
+_Last updated: 20 November 2026_
+
+**20 November 2026:** the engine has been ported from Swift to C++ (`PORT_PLAN.md`), with a Metal
+backend for macOS and a Vulkan backend for Windows and Linux. Both render the same images as the
+Swift version, which now lives in `legacy/`. Windows (RTX 3060 Ti) is the next platform to try. The
+lists below were written for the Swift version and still describe the engine; the performance
+numbers are from the Mac.
 
 ## Built so far
 
@@ -39,7 +45,8 @@ Budget for 60 fps: **16.6 ms**.
 | Night sky | 12.6–13.7 ms |
 
 The heaviest views run slightly over budget; in the app, dynamic resolution renders a little smaller
-to hold the frame rate. The app has only been run as a debug build so far.
+to hold the frame rate. (Measured with the Swift app's debug build; the C++ version is within noise
+of it on the same Mac.)
 
 ## Known limitations
 
@@ -75,6 +82,7 @@ to hold the frame rate. The app has only been run as a debug build so far.
 - [ ] Wildlife or ambient particles (birds, insects, falling leaves)
 
 ### Audio
+- [ ] Rain and thunder in the C++ version (SDL3 audio; the Swift app had them)
 - [ ] Wind, and rain that sounds different on water and on ground
 - [ ] Thunder that echoes off the terrain
 - [ ] Ambient sound by time of day (birds by day, insects at night)

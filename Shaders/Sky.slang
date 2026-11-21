@@ -1,5 +1,4 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "_Common.slang"
 
 // ===========================================================================
 // Physically based sky: single scattering through a planet-sized atmosphere with
@@ -26,20 +25,23 @@ struct SkyUniforms {
     float4 moonPhase;        // x: lit fraction of the moon (0 new ... 1 full)
 };
 
-constant float groundRadius = 6360.0f;
-constant float atmosphereRadius = 6460.0f;
-constant float3 rayleighScattering = float3(5.802f, 13.558f, 33.1f) * 1e-3f;   // per km
-constant float rayleighHeight = 8.0f;
-constant float mieScattering = 3.996e-3f;
-constant float mieExtinction = 8.396e-3f;     // scattering + absorption
-constant float mieHeight = 1.2f;
-constant float mieG = 0.8f;
-constant float3 ozoneAbsorption = float3(0.650f, 1.881f, 0.085f) * 1e-3f;
+static const float groundRadius = 6360.0f;
+static const float atmosphereRadius = 6460.0f;
+static const float3 rayleighScattering = float3(5.802f, 13.558f, 33.1f) * 1e-3f;   // per km
+static const float rayleighHeight = 8.0f;
+static const float mieScattering = 3.996e-3f;
+static const float mieExtinction = 8.396e-3f;     // scattering + absorption
+static const float mieHeight = 1.2f;
+static const float mieG = 0.8f;
+static const float3 ozoneAbsorption = float3(0.650f, 1.881f, 0.085f) * 1e-3f;
 
-constexpr sampler lutSampler(filter::linear, address::clamp_to_edge);
+ConstantBuffer<SkyUniforms> u : register(b0);
+WTexture2D<float4> lutOut : register(u0);          // compute: the table being built
+Texture2D<float4> transmittance : register(t1);    // sky view table pass
+Texture2D<float4> skyView : register(t0);          // background sky
 
 // Distance along the ray to a sphere of radius R centered at the planet center (-1 if missed).
-static float raySphere(float3 pos, float3 dir, float R, bool nearHit) {
+float raySphere(float3 pos, float3 dir, float R, bool nearHit) {
     float b = dot(pos, dir);
     float c = dot(pos, pos) - R * R;
     float disc = b * b - c;
@@ -48,7 +50,7 @@ static float raySphere(float3 pos, float3 dir, float R, bool nearHit) {
     return nearHit ? -b - s : -b + s;
 }
 
-static void mediumAt(float height, thread float3 &scatterR, thread float &scatterM, thread float3 &extinction) {
+void mediumAt(float height, out float3 scatterR, out float scatterM, out float3 extinction) {
     float dR = exp(-height / rayleighHeight);
     float dM = exp(-height / mieHeight);
     float dO = max(0.0f, 1.0f - abs(height - 25.0f) / 15.0f);
@@ -57,22 +59,24 @@ static void mediumAt(float height, thread float3 &scatterR, thread float &scatte
     extinction = rayleighScattering * dR + mieExtinction * dM + ozoneAbsorption * dO;
 }
 
-static float3 sunTransmittance(float r, float cosZenith, texture2d<float> lut) {
+float3 sunTransmittance(float r, float cosZenith, Texture2D<float4> lut) {
     float2 uv = float2(cosZenith * 0.5f + 0.5f, (r - groundRadius) / (atmosphereRadius - groundRadius));
-    return lut.sample(lutSampler, uv).rgb;
+    return lut.SampleLevel(linearClamp, uv, 0.0f).rgb;
 }
 
-kernel void transmittance_lut(texture2d<float, access::write> out [[texture(0)]],
-                              uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
-    float2 uv = (float2(gid) + 0.5f) / float2(out.get_width(), out.get_height());
+[shader("compute")] [numthreads(16, 16, 1)]
+void transmittance_lut(uint2 gid : SV_DispatchThreadID) {
+    uint width, height;
+    lutOut.GetDimensions(width, height);
+    if (gid.x >= width || gid.y >= height) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(width, height);
     float cosZ = uv.x * 2.0f - 1.0f;
     float r = groundRadius + uv.y * (atmosphereRadius - groundRadius);
     float3 pos = float3(0.0f, r, 0.0f);
     float3 dir = float3(sqrt(max(1.0f - cosZ * cosZ, 0.0f)), cosZ, 0.0f);
 
     float tGround = raySphere(pos, dir, groundRadius, true);
-    if (tGround > 0.0f) { out.write(float4(0.0f), gid); return; }   // the sun is below the horizon
+    if (tGround > 0.0f) { lutOut.Store(gid, float4(0.0f)); return; }   // the sun is below the horizon
     float tTop = raySphere(pos, dir, atmosphereRadius, false);
 
     const int steps = 40;
@@ -84,12 +88,12 @@ kernel void transmittance_lut(texture2d<float, access::write> out [[texture(0)]]
         mediumAt(length(p) - groundRadius, sR, sM, ext);
         opticalDepth += ext * dt;
     }
-    out.write(float4(exp(-opticalDepth), 1.0f), gid);
+    lutOut.Store(gid, float4(exp(-opticalDepth), 1.0f));
 }
 
 // Rayleigh and Mie in-scattering of one light (sun or moon) at a point of the march.
-static float3 scatterLight(float3 p, float r, float3 dir, float3 lightDir, float intensity,
-                           float3 sR, float sM, texture2d<float> transmittance) {
+float3 scatterLight(float3 p, float r, float3 dir, float3 lightDir, float intensity,
+                           float3 sR, float sM, Texture2D<float4> transmittance) {
     if (intensity <= 0.0f) return float3(0.0f);
     float cosTheta = dot(dir, lightDir);
     float phaseR = 3.0f / (16.0f * M_PI_F) * (1.0f + cosTheta * cosTheta);
@@ -101,12 +105,12 @@ static float3 scatterLight(float3 p, float r, float3 dir, float3 lightDir, float
     return ((sR * phaseR + sM * phaseM) + (sR + sM) * (0.6f / (4.0f * M_PI_F))) * lightT * intensity;
 }
 
-kernel void sky_view_lut(texture2d<float, access::write> out [[texture(0)]],
-                         texture2d<float> transmittance [[texture(1)]],
-                         constant SkyUniforms &u [[buffer(0)]],
-                         uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
-    float2 uv = (float2(gid) + 0.5f) / float2(out.get_width(), out.get_height());
+[shader("compute")] [numthreads(16, 16, 1)]
+void sky_view_lut(uint2 gid : SV_DispatchThreadID) {
+    uint width, height;
+    lutOut.GetDimensions(width, height);
+    if (gid.x >= width || gid.y >= height) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(width, height);
 
     // Rows are packed tighter near the horizon, where the sky changes fastest.
     float vc = uv.y - 0.5f;
@@ -163,42 +167,41 @@ kernel void sky_view_lut(texture2d<float, access::write> out [[texture(0)]],
     // Below the horizon the distant land just gets darker under the cloud.
     float aboveHorizon = smoothstep(-0.08f, 0.02f, dir.y);
     float3 overcast = float3(0.93f, 0.96f, 1.0f) * u.weather.y * (0.7f + 0.3f * saturate(dir.y * 2.0f + 0.4f));
-    radiance = mix(radiance, overcast, u.weather.x * aboveHorizon);
+    radiance = lerp(radiance, overcast, u.weather.x * aboveHorizon);
     radiance *= 1.0f - u.weather.x * (1.0f - aboveHorizon) * 0.7f;
     // Lightning briefly lights the whole sky.
     radiance += float3(0.7f, 0.75f, 1.0f) * u.weather.z * u.weather.w * 0.04f;
 
-    out.write(float4(radiance, 1.0f), gid);
+    lutOut.Store(gid, float4(radiance, 1.0f));
 }
 
 // ---------------------------------------------------------------------------
 // Background sky, drawn first in the scene pass (terrain covers it where present)
 // ---------------------------------------------------------------------------
 
-constexpr sampler skySampler(filter::linear, s_address::repeat, t_address::clamp_to_edge);
-
-static float3 sampleSky(float3 dir, float3 sunDir, texture2d<float> skyView) {
+float3 sampleSky(float3 dir, float3 sunDir, Texture2D<float4> skyView) {
     float lat = asin(clamp(dir.y, -1.0f, 1.0f));
     float az = atan2(dir.z, dir.x);   // absolute compass direction (sun and moon both light the table)
     float v = 0.5f + 0.5f * sign(lat) * sqrt(abs(lat) / (0.5f * M_PI_F));
-    return skyView.sample(skySampler, float2(az / (2.0f * M_PI_F), v)).rgb;
+    return skyView.SampleLevel(skySampler, float2(az / (2.0f * M_PI_F), v), 0.0f).rgb;
 }
 
 struct SkyOut {
-    float4 position [[position]];
+    float4 position : SV_Position;
     float2 ndc;
 };
 
-vertex SkyOut sky_vertex(uint vid [[vertex_id]]) {
+[shader("vertex")]
+SkyOut sky_vertex(uint vid : SV_VertexID) {
     float2 p = float2((vid << 1) & 2, vid & 2) * 2.0f - 1.0f;
-    SkyOut out;
-    out.position = float4(p, 1.0f, 1.0f);
-    out.ndc = p;
-    return out;
+    SkyOut o;
+    o.position = float4(p, 1.0f, 1.0f);
+    o.ndc = p;
+    return o;
 }
 
-static float4 hash4(int3 c) {
-    uint4 v = uint4(as_type<uint3>(c), 0x68E31DA4u);
+float4 hash4(int3 c) {
+    uint4 v = uint4(asuint(c), 0x68E31DA4u);
     v = v * 1664525u + 1013904223u;
     v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
     v ^= v >> 16u;
@@ -207,7 +210,7 @@ static float4 hash4(int3 c) {
 }
 
 // Smooth 3D value noise and a few octaves of it, for the Milky Way's structure.
-static float valueNoise(float3 p) {
+float valueNoise(float3 p) {
     float3 i = floor(p), f = p - i;
     float3 u = f * f * (3.0f - 2.0f * f);
     int3 c = int3(i);
@@ -215,11 +218,11 @@ static float valueNoise(float3 p) {
     float n010 = hash4(c + int3(0, 1, 0)).x, n110 = hash4(c + int3(1, 1, 0)).x;
     float n001 = hash4(c + int3(0, 0, 1)).x, n101 = hash4(c + int3(1, 0, 1)).x;
     float n011 = hash4(c + int3(0, 1, 1)).x, n111 = hash4(c + int3(1, 1, 1)).x;
-    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
-               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+    return lerp(lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y),
+               lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y), u.z);
 }
 
-static float fbm3(float3 p, int octaves) {
+float fbm3(float3 p, int octaves) {
     float sum = 0.0f, amp = 0.5f;
     for (int i = 0; i < octaves; i++) { sum += amp * valueNoise(p); p *= 2.03f; amp *= 0.5f; }
     return sum;
@@ -227,17 +230,17 @@ static float fbm3(float3 p, int octaves) {
 
 // The galactic plane, as seen in the star frame: its normal, and the direction of the galactic
 // center (the brighter, warmer bulge).
-constant float3 galacticNormal = float3(0.36f, 0.48f, -0.80f);
-constant float3 galacticCenter = float3(0.80f, 0.26f, 0.54f);
+static const float3 galacticNormal = float3(0.36f, 0.48f, -0.80f);
+static const float3 galacticCenter = float3(0.80f, 0.26f, 0.54f);
 
 // 0...1: how close a direction is to the Milky Way band.
-static float milkyWayBand(float3 d) {
+float milkyWayBand(float3 d) {
     float lat = dot(d, normalize(galacticNormal));
     return exp(-lat * lat / 0.018f);
 }
 
 // Light of the Milky Way itself: a soft band, broken up by clumpy star clouds and dark dust lanes.
-static float3 milkyWay(float3 d) {
+float3 milkyWay(float3 d) {
     float band = milkyWayBand(d);
     if (band < 0.01f) return float3(0.0f);
     float lat = dot(d, normalize(galacticNormal));
@@ -248,13 +251,13 @@ static float3 milkyWay(float3 d) {
     float dust = smoothstep(0.4f, 0.65f, fbm3(d * 18.0f + 7.7f, 4));
     float light = band * (0.2f + 1.6f * clouds * clouds) * (1.0f - 0.85f * rift) * (1.0f - 0.55f * dust);
     light *= 0.5f + 1.6f * core;
-    float3 tint = mix(float3(0.70f, 0.78f, 1.0f), float3(1.0f, 0.88f, 0.70f), core);
+    float3 tint = lerp(float3(0.70f, 0.78f, 1.0f), float3(1.0f, 0.88f, 0.70f), core);
     return tint * light * 0.009f;
 }
 
 // Stars: at most one per cell of a 3D grid around the viewer, with a spread of brightness and
 // color (cool blue-white to warm orange). Many more (fainter) stars inside the Milky Way.
-static float3 starField(float3 d, float time) {
+float3 starField(float3 d, float time) {
     float3 p = d * 260.0f;
     int3 cell = int3(floor(p));
     float3 f = p - floor(p);
@@ -262,18 +265,17 @@ static float3 starField(float3 d, float time) {
     float density = 0.04f + 0.16f * milkyWayBand(d);
     if (h.x > density) return float3(0.0f);
     float3 center = 0.25f + h.yzw * 0.5f;
-    float dist2 = length_squared(f - center);
+    float dist2 = dot(f - center, f - center);
     float brightness = 0.2f + pow(h.y, 8.0f) * 6.0f;
     if (h.x > 0.04f) brightness *= 0.35f;   // the extra Milky Way stars are faint
     float twinkle = 0.75f + 0.25f * sin(time * (3.0f + h.z * 5.0f) + h.w * 40.0f);
-    float3 tint = mix(float3(1.0f, 0.82f, 0.62f), float3(0.72f, 0.84f, 1.0f), h.z);
+    float3 tint = lerp(float3(1.0f, 0.82f, 0.62f), float3(0.72f, 0.84f, 1.0f), h.z);
     return tint * brightness * twinkle * exp(-dist2 * 18.0f) * 0.02f;
 }
 
-fragment float4 sky_fragment(SkyOut in [[stage_in]],
-                             constant SkyUniforms &u [[buffer(0)]],
-                             texture2d<float> skyView [[texture(0)]]) {
-    float4 farPoint = u.invViewProjection * float4(in.ndc, 1.0f, 1.0f);
+[shader("fragment")]
+float4 sky_fragment(SkyOut i) : SV_Target {
+    float4 farPoint = mul(u.invViewProjection, float4(i.ndc, 1.0f, 1.0f));
     float3 dir = normalize(farPoint.xyz / farPoint.w - u.cameraPosition.xyz);
     float3 L = normalize(u.sunDirection.xyz);
     float3 color = sampleSky(dir, L, skyView);
