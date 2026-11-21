@@ -1,0 +1,68 @@
+# Leggara Engine, C++ version (see PORT_PLAN.md). The Swift app keeps building with `swift build`;
+# this builds the C++ one:
+#   .tools/cmake-4.4.5-macos-universal/CMake.app/Contents/bin/cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+#   .tools/cmake-4.4.5-macos-universal/CMake.app/Contents/bin/cmake --build build -j
+# Dependencies are unpacked into the git-ignored third_party/ folder (versions below; see CLAUDE.md).
+
+cmake_minimum_required(VERSION 3.24)
+project(LeggaraEngine LANGUAGES C CXX OBJCXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(THIRD_PARTY ${CMAKE_SOURCE_DIR}/third_party)
+set(SDL_DIR ${THIRD_PARTY}/SDL3-3.4.20)
+set(IMGUI_DIR ${THIRD_PARTY}/imgui-1.93.0)
+set(METAL_CPP_DIR ${THIRD_PARTY}/metal-cpp)     # metal-cpp 26.4
+set(STB_DIR ${THIRD_PARTY}/stb)                 # stb_image_write.h, nothings/stb 3f9200a
+
+foreach(dir ${SDL_DIR} ${IMGUI_DIR} ${METAL_CPP_DIR} ${STB_DIR})
+    if(NOT EXISTS ${dir})
+        message(FATAL_ERROR "Missing ${dir}: unpack the dependencies into third_party/ (see CLAUDE.md)")
+    endif()
+endforeach()
+
+# --- SDL3: window, input (later: audio), built static with the project -------------------------
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${SDL_DIR} ${CMAKE_BINARY_DIR}/SDL3 EXCLUDE_FROM_ALL)
+
+# --- Dear ImGui with the SDL3 and Metal (metal-cpp interface) backends --------------------------
+add_library(imgui STATIC
+    ${IMGUI_DIR}/imgui.cpp
+    ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_metal.mm)
+target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends ${METAL_CPP_DIR})
+target_compile_definitions(imgui PUBLIC IMGUI_IMPL_METAL_CPP)
+target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
+
+# --- The engine ----------------------------------------------------------------------------------
+add_executable(leggara
+    cpp/app/main.cpp
+    cpp/app/Snapshot.cpp
+    cpp/app/StbImpl.cpp
+    cpp/sim/Camera.cpp
+    cpp/sim/TimeOfDay.cpp
+    cpp/sim/Weather.cpp
+    cpp/sim/Atmosphere.cpp
+    cpp/renderer/Renderer.cpp
+    cpp/gpu/metal/MetalBackend.cpp
+    cpp/gpu/metal/MetalImGui.cpp)
+set_target_properties(leggara PROPERTIES OUTPUT_NAME LeggaraEngine)
+target_include_directories(leggara PRIVATE ${METAL_CPP_DIR} ${STB_DIR})
+# Shaders: the generated Metal next to the Swift sources (Scripts/build_shaders.py writes them),
+# compiled from source at startup. LEGGARA_SHADER_DIR in the environment overrides this.
+target_compile_definitions(leggara PRIVATE LEGGARA_SHADER_DIR="${CMAKE_SOURCE_DIR}/Sources/LeggaraEngine")
+target_compile_options(leggara PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(leggara PRIVATE imgui SDL3::SDL3-static
+    "-framework Metal" "-framework QuartzCore" "-framework Foundation")

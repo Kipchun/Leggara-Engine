@@ -83,7 +83,7 @@ snapshot mode, at the same views, comparing images and GPU time.
    generate MSL, and load that MSL in today's Swift renderer in place of the hand-written files.
    Shader bugs are then found in isolation, before any C++ exists. Done when snapshots match the
    current ones.
-2. **C++ skeleton.**
+2. **C++ skeleton.** _Done (see "Phase 2 results" below)._
    - Build and window: CMake, SDL3 window, ImGui sliders.
    - Code: the simulation code ported, and the GPU layer with the metal-cpp backend.
    - Done when it clears the screen and draws the sky on macOS.
@@ -152,3 +152,80 @@ What phase 1 taught, for the next phases:
   `SampleCmpLevelZero`, which Slang turns into Metal depth textures.
 - **Tooling added:** `LEGGARA_FIXED_CLOCK=1` makes snapshots repeatable, so later phases (metal-cpp,
   Vulkan) can be compared to the Swift app pixel by pixel.
+
+## Phase 2 results (20 Nov 2026)
+
+A C++20 / CMake build on macOS (`build/LeggaraEngine`) opens an SDL3 window and draws the
+physically based sky with the Swift app's shaders, with ImGui sliders (weather, time of day + animate,
+moon phase, bloom & grading), orbit / pan / zoom / double-click reset, and the same snapshot mode
+(`--snapshot out.png [WxH] [--weather] [--time] [--moon] [--camera …] [--animate] [--no-post]`,
+`LEGGARA_FIXED_CLOCK`, `LEGGARA_EXPOSURE`, `LEGGARA_SUN`, `LEGGARA_SNAPSHOT_SPIN`, median GPU time).
+
+- **Layout:** `cpp/sim` (camera, time of day, weather, atmosphere, `Math.h`), `cpp/gpu/Gpu.h` (the GPU
+  layer) with `cpp/gpu/metal` (metal-cpp backend, ImGui glue), `cpp/renderer` (`Renderer`,
+  `Uniforms.h`), `cpp/app` (SDL3 window, ImGui panel, input, snapshot mode, audio stub).
+- **Dependencies** (git-ignored, see CLAUDE.md): CMake 4.4.5, SDL3 3.4.20 (built static from
+  source), Dear ImGui 1.93.0, metal-cpp 26.4, stb_image_write (nothings/stb 3f9200a). The math is a
+  ~200-line header instead of glm.
+- **Passes so far:** transmittance table (once), sky view table, sky into an `rg11b10Float` HDR
+  target (with a depth buffer, ready for terrain), average luminance (auto-exposure works), tone
+  mapping with sharpening and grading. Bloom is a 1×1 black texture. No TAA: the scene renders at the
+  output resolution without jitter.
+
+**Compared with the Swift app** (1280×800, `LEGGARA_FIXED_CLOCK=1`, fixed exposure, sky regions only;
+differences in 0–255 sRGB steps):
+
+| View | Region | `--no-post` mean / p99 | Notes |
+|---|---|---|---|
+| Straight up (`--weather 0 --camera 0.6,-1.4,40,200,0,0`) | > ~70° from the sun | 1.25 / 2 | |
+| Sunset over the lake | clear gap between clouds | 1.0 / 2 | |
+| Night sky (exposure 40) | above the tree line | 1.4 / 10 | p99 from star detail |
+| Toward the sun | — | not comparable | clouds + light shafts cover the sky |
+
+Sun disk, moon and star positions match. What remains, each checked:
+
+- **About +1 step, mostly blue, C++ brighter.** `rg11b10Float` keeps 5 mantissa bits for blue, and
+  each write rounds down slightly. The Swift image goes through more of these targets (water copy,
+  cloud composite, 16 frames of TAA history, display target) than the C++ one. Rendering the C++ HDR
+  target as RGBA16Float instead moved it the other way by the predicted amount (−0.6 blue).
+  It should go away once those passes are ported.
+- **Glow within ~70° of the sun** (up to 20 steps near the sun in the straight-up view): the cloud
+  pass's light shafts (haze in-scattering, `Clouds.slang`), drawn even in clear weather. Comes with
+  clouds in phase 3.
+- **Star and Milky Way detail** (p99 ~10): the Swift app renders at 75% and TAA upscales it, so its
+  stars are softer and slightly larger. The sun disk's thin dark rim is the tone mapping sharpen,
+  visible in both.
+- **With post effects on, ~6% darker** (about −2 to −3 steps): the bloom mix (`bloomStrength` 0.06)
+  blends towards the black stand-in instead of the blurred image.
+
+GPU time: ~0.5 ms at 1280×800, 1.4–3.3 ms at 2560×1600 (sky only; numbers vary with GPU clocks).
+The window app runs at display refresh with flat memory use over 20 s.
+
+Not checked here: the window's sliders and mouse/trackpad input. Screen capture isn't available,
+so they need trying by hand. The app was only checked to start, run its frame loop and quit cleanly.
+
+What phase 2 taught, for the next phases:
+
+- **GPU layer shape.** Abstract classes (`gpu::Device`, `CommandBuffer`, `ComputeEncoder`,
+  `RenderEncoder`, `Texture`, `Buffer`, pipelines, `Surface`/`Drawable`), with a factory per backend.
+  Binding follows the shaders' Metal slots per stage (`setTexture(stage, slot, …)`, `setBytes`).
+  Depth test/write are part of `RenderPipelineDesc` (as in Vulkan); Metal keeps a depth state next to
+  the pipeline. Blending is per target with alpha always "keep destination", as every Swift pass uses.
+  The sampler table is created by the device and bound by every encoder it hands out.
+- **metal-cpp ownership.** `new…`/`alloc` results are released by the wrapper objects; everything
+  else is autoreleased, so each frame runs inside a `gpu::FrameScope` (an autorelease pool; a
+  no-op on Vulkan). Without it memory grows every frame.
+- **ImGui's Metal backend** is Objective-C++ even with its metal-cpp interface
+  (`IMGUI_IMPL_METAL_CPP`), and must be compiled **without** ARC in that mode. It lives behind
+  `gpu/GpuImGui.h`, so the app stays free of Metal types; the Vulkan backend needs its own glue file.
+- **SDL3 on macOS:** mouse deltas are in points even on Retina (the units the camera speeds were tuned
+  in). Wheel deltas are already scaled so one factor (×0.1) matches the Swift app for trackpads and
+  mice alike. `SDL_EVENT_PINCH_UPDATE`'s `scale` is 1 + NSEvent magnification.
+- **Clock.** The fixed snapshot clock must start `lastTime` at the same point (100 s) as the Swift
+  app, or the first frame's `dt` differs (it feeds weather, animation and exposure adaptation).
+- **Uniforms.** `cpp/renderer/Uniforms.h` holds the structs with `static_assert`ed sizes. The Slang
+  side still declares its own copy. Sharing one header with Slang (the plan's goal) still needs a
+  small shim for `float4`/`float4x4`; worth doing as each pass's struct moves over in phase 3.
+- **Comparisons.** zsh doesn't split an unquoted `$ARGS` into words, so a view's arguments in a
+  variable reach the app as one string and are silently ignored (you get the default overview). Run
+  comparison scripts with bash.

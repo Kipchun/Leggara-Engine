@@ -15,3 +15,8 @@ DerivedData/
 
 # Downloaded tools (Slang compiler)
 .tools/
+
+# C++ build: downloaded dependencies and CMake build trees
+third_party/
+build/
+build-*/
