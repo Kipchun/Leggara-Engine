@@ -6,16 +6,19 @@
 // CLAUDE.md), set on the encoder before a draw or dispatch. The Vulkan backend (phase 4) maps
 // those slots onto descriptor sets and push constants.
 //
-// No backend types appear here: the Metal backend lives in gpu/metal, and nothing outside it
-// includes Metal headers.
+// No backend types appear here: the Metal backend lives in gpu/metal and the Vulkan one in
+// gpu/vulkan, and nothing outside them includes Metal or Vulkan headers.
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace gpu {
+
+enum class Backend { Metal, Vulkan };
 
 enum class PixelFormat {
     Invalid,
@@ -211,6 +214,10 @@ public:
     virtual void end() = 0;
     /// The backend's own encoder object (for the ImGui glue inside the backend only).
     virtual void* native() = 0;
+    /// Records commands with the backend's own API at this point of the pass (ImGui glue only).
+    /// Metal: called with the MTLRenderCommandEncoder; Vulkan: with the VkCommandBuffer, inside
+    /// the pass's rendering scope.
+    virtual void nativeCommands(std::function<void(void* native)> record) = 0;
 };
 
 /// Copies, fills and mipmap generation (Metal: a blit encoder; Vulkan: transfer commands).
@@ -235,10 +242,19 @@ public:
     virtual Texture& texture() = 0;
 };
 
-/// The window's swap chain. On Metal: a CAMetalLayer.
+/// Where a window's surface comes from: the CAMetalLayer for Metal; for Vulkan, a function that
+/// creates a VkSurfaceKHR for the given VkInstance (SDL does that) and returns it.
+struct SurfaceSource {
+    void* metalLayer = nullptr;
+    std::function<uint64_t(void* vkInstance)> createVulkanSurface;
+};
+
+/// The window's swap chain. On Metal: a CAMetalLayer; on Vulkan: a VkSwapchainKHR.
 class Surface {
 public:
     virtual ~Surface() = default;
+    /// Number of images in the swap chain (the ImGui backend wants to know).
+    virtual uint32_t imageCount() const = 0;
     virtual void resize(uint32_t width, uint32_t height) = 0;
     virtual PixelFormat format() const = 0;
     /// The next image to draw into (nullptr when none is available, e.g. a minimized window).
@@ -264,10 +280,11 @@ public:
 class Device {
 public:
     virtual ~Device() = default;
+    virtual Backend backend() const = 0;
     virtual std::string name() const = 0;
 
-    /// Loads `<shader directory>/<name>.metal` (Metal) and compiles it. Throws std::runtime_error
-    /// with the compiler's message on failure.
+    /// Loads `<shader directory>/<name>.metal` and compiles it (Metal), or the SPIR-V of its entry
+    /// points and `<name>.layout` (Vulkan). Throws std::runtime_error on failure.
     virtual std::unique_ptr<Library> loadLibrary(const std::string& name) = 0;
     /// Pipelines look entry points up as `name` or `name::name` (Slang puts each in a namespace).
     virtual std::unique_ptr<ComputePipeline> computePipeline(const Library& library, const std::string& entry) = 0;
@@ -277,8 +294,8 @@ public:
     virtual std::unique_ptr<Buffer> buffer(size_t size, Memory memory, const void* initial = nullptr) = 0;
 
     virtual std::unique_ptr<CommandBuffer> commandBuffer() = 0;
-    /// A surface for a native window layer (on macOS: the CAMetalLayer SDL creates).
-    virtual std::unique_ptr<Surface> surface(void* nativeLayer, PixelFormat format) = 0;
+    /// The swap chain of a window.
+    virtual std::unique_ptr<Surface> surface(const SurfaceSource& source, PixelFormat format) = 0;
 
     /// Directory the shader sources are loaded from.
     virtual void setShaderDirectory(const std::string& directory) = 0;
@@ -288,6 +305,19 @@ public:
 
 /// The Metal device (macOS). Returns nullptr if there is no GPU.
 std::unique_ptr<Device> createMetalDevice();
+
+/// The Vulkan device (1.3 or newer). `instanceExtensions` are what the window system needs
+/// (SDL_Vulkan_GetInstanceExtensions; empty for snapshots). Validation layers are on unless
+/// LEGGARA_VALIDATION=0. Throws std::runtime_error if Vulkan can't be set up.
+std::unique_ptr<Device> createVulkanDevice(const std::vector<std::string>& instanceExtensions);
+
+/// Validation messages reported so far (errors and warnings), for snapshot mode to print.
+int vulkanValidationMessages();
+
+/// Points the Vulkan loader at the SDK's drivers and layers when they aren't installed
+/// system-wide (macOS). Call before anything else loads Vulkan (SDL_Vulkan_LoadLibrary);
+/// createVulkanDevice calls it too.
+void configureVulkanLoader();
 
 /// Frees temporary objects the backend created during a frame (Metal: an autorelease pool).
 /// Keep one alive around each frame's work.

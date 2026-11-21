@@ -8,9 +8,9 @@
 #include "imgui.h"
 #include "imgui_impl_metal.h"
 
-namespace gpu::imgui {
+namespace gpu::imgui::metal {
 
-bool init(Device& device) { return ImGui_ImplMetal_Init(static_cast<MTL::Device*>(device.native())); }
+bool init(Device& device, Surface&) { return ImGui_ImplMetal_Init(static_cast<MTL::Device*>(device.native())); }
 
 void shutdown() { ImGui_ImplMetal_Shutdown(); }
 
@@ -21,4 +21,4 @@ void render(ImDrawData* drawData, CommandBuffer& commandBuffer, RenderEncoder& e
                                    static_cast<MTL::RenderCommandEncoder*>(encoder.native()));
 }
 
-}  // namespace gpu::imgui
+}  // namespace gpu::imgui::metal

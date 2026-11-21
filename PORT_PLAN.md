@@ -92,7 +92,7 @@ snapshot mode, at the same views, comparing images and GPU time.
    because it is closest to the current code, so differences come from the port, not the API.
    Snapshot mode and GPU timing come along. Done when every standard view matches the Swift app
    and frame times are within noise.
-4. **Vulkan backend.** Implement the GPU layer on Vulkan with validation layers on.
+4. **Vulkan backend.** _Done on this Mac through MoltenVK (see "Phase 4 results" below)._ Implement the GPU layer on Vulkan with validation layers on.
    - On this Mac it can already be run through MoltenVK, as a test only. That finds most bugs
      before a Windows or Linux machine is involved.
    - Done when it runs clean under validation and its snapshots match the Metal backend.
@@ -301,3 +301,78 @@ What phase 3 taught, for the next phases:
 - **Mesh textures:** the Swift loader's premultiply / un-premultiply round trip (through
   CoreGraphics) is reproduced, so cut-out edges and the fill colors under them match.
 - **Matrix precision matters for TAA comparisons**: keep the inverse in double precision.
+
+## Phase 4 results (20 Nov 2026)
+
+`cpp/gpu/vulkan` implements the GPU layer on Vulkan 1.3 (vk-bootstrap v1.4.363, VMA v3.5.0, the
+LunarG SDK 1.4.363.1 in `.tools/VulkanSDK`). `--vulkan` (or `LEGGARA_GPU=vulkan`) selects it for the
+window and for snapshots; Metal stays the default. On this Mac it runs through MoltenVK 1.4.2.
+
+**How it fits the Metal-shaped renderer:**
+
+- **Shaders:** `Scripts/build_shaders.py --spirv DIR` compiles each entry point to SPIR-V
+  (scalar block layout, so structs pack like Metal's) and rewrites the Binding/DescriptorSet
+  decorations: binding = stage base (vertex/compute 0, fragment 128) + kind base (buffers 0,
+  textures 32, samplers 64) + Metal slot, all in set 0. `<Name>.layout` lists each entry point's
+  resources and descriptor types. CMake runs it at build time into `build/shaders`; the Slang
+  sources needed no changes, and the generated `.metal` files are unchanged.
+- **Descriptors:** one push-descriptor set per pipeline (VK_KHR_push_descriptor), built from the
+  layout files. The sampler table is immutable samplers. `setBytes` data goes into a per-frame
+  upload buffer, recycled when the frame's fence signals.
+- **Barriers:** every texture and buffer tracks its layout, last write and reads since. Compute
+  and copy commands get their barriers right before them (Metal's in-order behavior). Render
+  encoders record their commands and replay them in `end()`, after one batch of barriers for
+  everything the pass touches. A resource bound for writing and reading in one dispatch goes
+  to GENERAL.
+- **Other mappings:** negative-height viewport (clip space as on Metal); front face clockwise
+  (Metal's default; with the flipped viewport the window coordinates are the same); depth state
+  in the pipeline; depth bias, viewport and topology as dynamic state; timestamp queries for the
+  GPU time; resources destroyed while in flight are freed when their frame retires.
+
+**Checked:**
+
+- **Validation:** standard + synchronization validation on, 0 messages in all 11 standard views,
+  `--animate`, `LEGGARA_SNAPSHOT_SPIN` and an 18-second window run (swap chain, ImGui, dynamic
+  resolution). As a test of the test, removing all barriers produced layout errors and
+  synchronization hazards, so the zero is meaningful.
+- **Images, Vulkan vs Metal** (1280×800, fixed clock): overview 0.56, ground 0.77, shore 0.91,
+  lake 0.53, meadow 0.68, mountains 0.85, toward the sun 0.56, storm 0.41, sunset 0.40, night 0.13,
+  underwater 0.07 (mean difference /255, no color bias); `--animate` 0.45, spin 0.57.
+- **GPU time at 2560×1600**, validation off: overview 19.9 ms (Metal 18.2), shore 22.8 (Metal 23.9).
+  MoltenVK translates to Metal, so this says little about Vulkan on real drivers.
+
+**Bugs found on the way** (fixed):
+
+- **`SV_VertexID` excludes the base vertex on Vulkan** (Slang subtracts it, as Direct3D defines
+  it), while Metal's vertex id includes it. Every glTF model after the first in a set read the
+  wrong vertices. Fix: the merged index buffers now hold absolute indices and draws use base vertex
+  0 (`MeshAssets.cpp`); the Metal image is unchanged. `SV_InstanceID` excludes the base instance
+  on both, so instance data is unaffected.
+- **Front-face winding**: counter-clockwise made two-sided grass and leaves dark (normals flipped
+  on the wrong side). Clockwise, as on Metal.
+- **Std430 layout** padded `MeshVertex` to 48 bytes: SPIR-V is now compiled with scalar layout.
+
+**Not done / open:**
+
+- **KosmicKrisp** (LunarG's other Vulkan-on-Metal driver, `LEGGARA_VULKAN_DRIVER=kosmickrisp`) runs
+  with no validation messages but renders differently (streaked clouds, terrain shading; mean
+  15.6/255 in the ground view). MoltenVK runs the same SPIR-V and calls and matches Metal, so this
+  looks like a driver difference; worth checking again against a native driver in phase 5 before
+  deciding.
+- **Window resizing** on Vulkan (swap chain recreation) wasn't exercised: no input can be sent to
+  the window here. The window sliders and camera on Vulkan weren't tried by hand either.
+- **Windows and Linux** builds: the backend has no macOS-only code apart from the loader setup and
+  the Metal backend being compiled on Apple. CMake still links the Metal frameworks
+  unconditionally; that and SDL's Vulkan loader path need a small change in phase 5.
+
+What phase 4 taught, for the next phases:
+
+- **Two Slang system values differ from Metal on Vulkan:** `SV_VertexID` (base vertex excluded) and
+  `SV_InstanceID` (base instance excluded, same as Metal). Keep base vertex 0 in every draw.
+- **MoltenVK always has primitive restart on**; harmless with 32-bit indices below 0xFFFFFFFF. Its
+  warning is noted once and not counted.
+- **vk-bootstrap enables VK_KHR_swapchain when surface setup is deferred**, so headless runs
+  (snapshots) must not defer it.
+- **SDL checks the loader's surface extensions when loading it**, so on macOS the loader must be
+  pointed at the SDK's drivers first (`gpu::configureVulkanLoader`).
+- **vk-bootstrap v1.4.363 is five source files** (two more than its older releases), about 1.6 MB.

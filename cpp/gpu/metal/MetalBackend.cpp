@@ -301,6 +301,7 @@ public:
         ended_ = true;
     }
     void* native() override { return encoder_; }
+    void nativeCommands(std::function<void(void*)> record) override { record(encoder_); }
 
 private:
     MTL::RenderCommandEncoder* encoder_;
@@ -424,6 +425,7 @@ public:
         layer_->setFramebufferOnly(true);
     }
     ~MetalSurface() override { layer_->release(); }
+    uint32_t imageCount() const override { return 3; }
 
     void resize(uint32_t width, uint32_t height) override {
         CGSize size = layer_->drawableSize();
@@ -456,6 +458,7 @@ public:
         device_->release();
     }
 
+    Backend backend() const override { return Backend::Metal; }
     std::string name() const override { return device_->name()->utf8String(); }
 
     void setShaderDirectory(const std::string& directory) override { shaderDirectory_ = directory; }
@@ -566,8 +569,8 @@ public:
         return std::make_unique<MetalCommandBuffer>(queue_->commandBuffer(), samplers_);
     }
 
-    std::unique_ptr<Surface> surface(void* nativeLayer, PixelFormat format) override {
-        return std::make_unique<MetalSurface>(static_cast<CA::MetalLayer*>(nativeLayer), device_, format);
+    std::unique_ptr<Surface> surface(const SurfaceSource& source, PixelFormat format) override {
+        return std::make_unique<MetalSurface>(static_cast<CA::MetalLayer*>(source.metalLayer), device_, format);
     }
 
     void* native() override { return device_; }
@@ -589,22 +592,6 @@ std::unique_ptr<Device> createMetalDevice() {
 
 FrameScope::FrameScope() : pool_(NS::AutoreleasePool::alloc()->init()) {}
 FrameScope::~FrameScope() { static_cast<NS::AutoreleasePool*>(pool_)->release(); }
-
-uint32_t bytesPerPixel(PixelFormat format) {
-    switch (format) {
-        case PixelFormat::BGRA8Unorm:
-        case PixelFormat::RGBA8Unorm:
-        case PixelFormat::RG11B10Float:
-        case PixelFormat::R32Float:
-        case PixelFormat::RG16Float:
-        case PixelFormat::Depth32Float: return 4;
-        case PixelFormat::RG32Float: return 8;
-        case PixelFormat::RGBA16Float: return 8;
-        case PixelFormat::R16Float: return 2;
-        case PixelFormat::Invalid: return 0;
-    }
-    return 0;
-}
 
 // Used by the ImGui glue (MetalImGui.cpp).
 MTL::RenderPassDescriptor* metalRenderPass(const RenderPassDesc& pass) {

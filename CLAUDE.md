@@ -41,6 +41,19 @@ build/LeggaraEngine --snapshot out.png 1280x800 --weather 0.3 --time 15   # same
   changing it there.
 - Renderer changes now go into both `Renderer.swift` and `cpp/renderer/Renderer.cpp` (plus
   `cpp/renderer/Uniforms.h` for uniform structs) until the Swift app is retired.
+- **Vulkan backend** (`cpp/gpu/vulkan`): add `--vulkan` (or `LEGGARA_GPU=vulkan`) to any command,
+  window or snapshot. Snapshots print the number of validation messages, which should be 0.
+  - Validation (with synchronization checks) is on by default; `LEGGARA_VALIDATION=0` turns it off
+    (for timing). `LEGGARA_VULKAN_DRIVER=kosmickrisp` uses LunarG's other driver instead of
+    MoltenVK (it renders differently, see `PORT_PLAN.md`).
+  - Needs the LunarG Vulkan SDK in `.tools/VulkanSDK/1.4.363.1` (installed headless, git-ignored),
+    or `VULKAN_SDK` set; plus `third_party/vk-bootstrap` (v1.4.363) and `third_party/vma` (v3.5.0).
+    Without an SDK the build has the Metal backend only.
+  - The build compiles the Slang shaders to SPIR-V into `build/shaders` (`build_shaders.py --spirv`);
+    bindings come from the Metal slots, so shaders need no Vulkan annotations. See the script's
+    docstring for the binding numbers.
+  - Every draw uses base vertex 0: on Vulkan the shaders' `SV_VertexID` excludes it, on Metal it
+    doesn't.
 - Every frame's GPU work runs inside a `gpu::FrameScope` (an autorelease pool for metal-cpp).
 - To compare with the Swift app, render the same view with both under `LEGGARA_FIXED_CLOCK=1` and a
   fixed `LEGGARA_EXPOSURE`, using bash (zsh doesn't word-split an unquoted `$ARGS`). Known
@@ -57,7 +70,8 @@ python3 Scripts/build_shaders.py [Name ...]   # then swift build
 
 - The script compiles each entry point on its own and merges them into one `.metal` per file, each in
   a namespace named after the entry point (`MTLLibrary.entryPoint(_:)` finds both forms). The
-  generated files are committed, so `swift build` works without Slang.
+  generated files are committed, so `swift build` works without Slang. With `--spirv DIR` it writes
+  SPIR-V for the C++ Vulkan backend instead (the CMake build does that by itself).
 - Slang lives in `.tools/slang-*/` (git-ignored; release from github.com/shader-slang/slang), or set
   `SLANGC`.
 - **Registers are the Metal slots** the renderer binds: `b`/`t`/`u` buffers → `[[buffer(N)]]`,

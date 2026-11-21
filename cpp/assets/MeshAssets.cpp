@@ -211,10 +211,13 @@ std::optional<MeshSet> load(gpu::Device& device, const std::string& folder, cons
         }
         auto it = std::find(texturePaths.begin(), texturePaths.end(), mesh->texture);
         if (it == texturePaths.end()) it = texturePaths.insert(texturePaths.end(), mesh->texture);
-        set.parts.push_back({uint32_t(mesh->indices.size()), uint32_t(indices.size()), int32_t(vertices.size() / 8),
-                             int(it - texturePaths.begin())});
+        // Indices point into the merged vertex buffer directly (base vertex 0). The Swift app
+        // draws with a base vertex instead, which Metal's vertex id includes but the shaders'
+        // SV_VertexID on Vulkan doesn't (Slang subtracts it, as Direct3D defines it).
+        uint32_t baseVertex = uint32_t(vertices.size() / 8);
+        set.parts.push_back({uint32_t(mesh->indices.size()), uint32_t(indices.size()), 0, int(it - texturePaths.begin())});
         vertices.insert(vertices.end(), mesh->vertices.begin(), mesh->vertices.end());
-        indices.insert(indices.end(), mesh->indices.begin(), mesh->indices.end());
+        for (uint32_t index : mesh->indices) indices.push_back(index + baseVertex);
     }
     for (const std::string& path : texturePaths) {
         auto texture = loadTexture(device, path, columns, rows);
