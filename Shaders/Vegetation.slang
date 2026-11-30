@@ -15,6 +15,15 @@ struct VegetationUniforms {
     float4 wind;             // xy: wind direction, z: wind strength, w: haze density
 };
 
+// A Bézier grass blade (see grass_generate). 32 bytes.
+struct Blade {
+    float4 base;    // xyz: root position, w: height (m)
+    float facing;   // angle the blade faces (radians)
+    float width;    // m
+    uint color;     // pack4: rgb sqrt(2 × ground color), a: color variation
+    uint params;    // pack4: tip lean, grass density, sway phase, clump shade
+};
+
 struct GrassBlade {
     float4 base;    // xyz: root position, w: height (m)
     float4 shape;   // x: facing angle, y: width (m), z: color variation, w: sway phase
@@ -30,7 +39,18 @@ struct MeshVertex {
 
 struct Tree {
     float4 base;    // xyz: root position, w: size scale
-    float4 shape;   // x: rotation, y: color variation, z: sway phase, w: unused
+    float4 shape;   // x: rotation, y: color variation, z: sway phase, w: tree type
+};
+
+// What placement, culling and drawing need to know about a tree type (TreeTypeInfo in
+// Uniforms.h; filled from the generated meshes and the types' placement settings).
+struct TreeType {
+    float4 shape;      // x: height (m), y: height of the crown's middle, z: crown radius, w: bounding radius around (0, x / 2, 0)
+    float4 leafTint;   // rgb: leaf color (sRGB), multiplied with the leaf texture
+    float4 barkTint;   // rgb: bark color (sRGB)
+    float4 habitat;    // chance per candidate in: x forest, y forest edge, z meadow, w open ground
+    float4 size;       // x, y: scale range, z: how deep the foot sits in the ground (m), w: max distance (m, 0: no limit)
+    float4 extra;      // x: layer (0 canopy, 1 understory), y, z: distances (m) to the simpler meshes
 };
 
 float3 sampleSky(float3 dir, float3 sunDir, Texture2D<float4> skyView) {
@@ -42,14 +62,14 @@ float3 sampleSky(float3 dir, float3 sunDir, Texture2D<float4> skyView) {
 
 float3 srgbToLinear(float3 c) { return pow(c, 2.2f); }
 
-// --- Object shadows (trees and grass) from the cascaded shadow map -------------
+// --- Object shadows (trees) from the cascaded shadow map ----------------------
 struct ShadowUniforms {
     float4x4 cascades[3];   // world -> sun clip space, nearest cascade first
     float4 splits;          // xyz: far distance of each cascade (m)
     float4 texel;           // xyz: world size of one shadow texel in each cascade (m)
 };
 
-// 1 = lit, 0 = in a tree's or grass blade's shadow. `dist` is the distance from the camera.
+// 1 = lit, 0 = in a tree's shadow. `dist` is the distance from the camera.
 float objectShadow(float3 p, float3 n, float dist, ShadowUniforms s, Texture2DArray<float> map) {
     uint c = dist < s.splits.x ? 0u : (dist < s.splits.y ? 1u : 2u);
     if (dist > s.splits.z) return 1.0f;
@@ -73,14 +93,15 @@ float objectShadow(float3 p, float3 n, float dist, ShadowUniforms s, Texture2DAr
 ConstantBuffer<VegetationUniforms> u : register(b0);
 ConstantBuffer<ShadowUniforms> shadows : register(b1);   // fragment stages
 ConstantBuffer<float4> layer : register(b1);              // grass placement
-RWStructuredBuffer<GrassBlade> blades : register(u2);     // grass placement (blades)
+RWStructuredBuffer<Blade> blades : register(u2);          // grass placement (blades)
 RWStructuredBuffer<GrassBlade> clumps : register(u2);     // grass placement (clumps)
 RWStructuredBuffer<uint> grassArgs : register(u3);
 ConstantBuffer<uint> maxBlades : register(b4);
 ConstantBuffer<uint> capacity : register(b4);
-StructuredBuffer<GrassBlade> bladesIn : register(t1);    // grass drawing
+StructuredBuffer<Blade> bladesIn : register(t1);         // grass drawing
 StructuredBuffer<GrassBlade> clumpsIn : register(t1);
 ConstantBuffer<uint> maxBladesDrawn : register(b2);
+ConstantBuffer<uint> bladeSegments : register(b3);       // grass blade vertex stage: curve segments
 Texture3D<float4> vertexNoise : register(t0);             // grass vertex stages
 Texture2D<float4> heightMap : register(t0);               // placement
 Texture3D<float4> noise : register(t1);                   // placement
@@ -98,7 +119,9 @@ Texture2DArray<float> shadowMap : register(t4);
 Texture2D<float4> treeTexture : register(t5);
 Texture2D<float4> shadowTreeTexture : register(t0);       // shadow pass
 Texture2D<float4> cards : register(t5);
-Texture2D<float4> shadowCards : register(t0);             // shadow pass
+StructuredBuffer<TreeType> treeTypes : register(t6);       // tree placement, culling and drawing
+StructuredBuffer<float4> specimens : register(t7);         // trees_plant
+ConstantBuffer<uint> specimenCount : register(b5);
 
 float4 hash4(int2 c, uint seed) {
     uint4 v = uint4(asuint(c), seed, seed ^ 0x9E3779B9u);
@@ -136,6 +159,16 @@ float forestDensity(float h, float slope, float water, float2 xz, Texture3D<floa
     return band * flat * dry * smoothstep(0.35f, 0.55f, n);
 }
 
+// The band just outside the forests, where bushes and young trees gather: the ground rules of
+// forestDensity with its noise threshold moved outwards (it peaks where the forest fades out).
+float forestEdge(float h, float slope, float water, float2 xz, Texture3D<float4> noise) {
+    float band = smoothstep(35.0f, 60.0f, h) * (1.0f - smoothstep(100.0f, 125.0f, h));
+    float flat = 1.0f - smoothstep(0.12f, 0.25f, slope);
+    float dry = smoothstep(water + 5.0f, water + 9.0f, h);
+    float n = saturate((noise.SampleLevel(linearRepeat, float3(xz / 180.0f, 0.83f), 0.0f).r - 0.62f) / 0.33f);
+    return band * flat * dry * smoothstep(0.18f, 0.34f, n) * (1.0f - smoothstep(0.42f, 0.56f, n));
+}
+
 bool outsideView(float3 p, float4x4 vp, float margin) {
     float4 c = mul(vp, float4(p, 1.0f));
     return c.w <= 0.0f || abs(c.x) > c.w * margin || abs(c.y) > c.w * margin;
@@ -147,8 +180,9 @@ bool outsideView(float3 p, float4x4 vp, float margin) {
 // needles, not a hard shell, so its far side still catches some sun. `sheen`: strength of the waxy
 // highlight on grass blades. `leak`: fraction of sunlight that still gets through the shadow of
 // other branches; a crown is full of gaps, so its shaded side isn't fully cut off from the sun.
+// `sunReach`: fraction of the sun that gets this far down into the grass (grassSelfShadow; 1 for trees).
 float3 shadeVegetation(float3 p, float3 n, float3 albedo, float occlusion, float translucency,
-                              float wrap, float sheen, float leak,
+                              float wrap, float sheen, float leak, float sunReach,
                               VegetationUniforms u, Texture2D<float4> cloudShadow,
                               Texture2D<float4> skyView, Texture2D<float4> terrainLighting,
                               ShadowUniforms shadows, Texture2DArray<float> shadowMap) {
@@ -164,7 +198,7 @@ float3 shadeVegetation(float3 p, float3 n, float3 albedo, float occlusion, float
     float2 tuv = ((p.xz + halfSize) / cell + 0.5f) / float(textureSize(terrainLighting).x);
     float4 tl = terrainLighting.SampleLevel(linearClamp, tuv, 0.0f);
     sun *= saturate((p.y - tl.r) / (1.0f + tl.g * 0.03f) + 0.5f);
-    sun *= lerp(objectShadow(p, n, dist, shadows, shadowMap), 1.0f, leak);
+    sun *= lerp(objectShadow(p, n, dist, shadows, shadowMap), 1.0f, leak) * sunReach;
     float ao = tl.b * occlusion;
 
     // Diffuse, plus light coming through thin leaves/blades when lit from behind.
@@ -183,16 +217,70 @@ float3 shadeVegetation(float3 p, float3 n, float3 albedo, float occlusion, float
     float3 color = albedo / M_PI_F * light + u.sunColor.rgb * sun * highlight;
 
     float3 fogColor = sampleSky(normalize(float3(-V.x, max(-V.y, 0.03f), -V.z)), L, skyView);
-    return lerp(color, fogColor, 1.0f - exp(-dist * u.wind.w));
+    return lerp(color, fogColor, hazeAmount(u.cameraPosition.xyz, p, u.wind.w));
 }
 
 // ===========================================================================
 // Grass
 // ===========================================================================
 
+// Blades are cubic Bézier curves, built on the GPU every frame (the approach Ghost of Tsushima
+// took): placement stores a few numbers per blade, and the vertex shader evaluates the curve.
+// Three things make a field read as one surface with the ground instead of objects on it:
+//  - Each blade's root color is the meadow color of the terrain under it (meadowShade), so the
+//    grass is the ground, grown upwards, and fades into the bare terrain at the edge.
+//  - Blades come in clumps (Voronoi cells about a meter across) that share height, lean and
+//    shade, which gives the field its tufts and partings.
+//  - Wind moves the curve's control points, so blades bend along their length.
+
+// Fake self-shadowing inside the grass. Blades don't cast into the shadow map (blade-on-blade
+// shadows from it were sharp, noisy streaks), so the shade a meadow casts on itself is
+// approximated from how deep a point sits in the grass:
+//  - Sunlight enters from above at the sun's angle and is thinned by the blades it passes
+//    (Beer-Lambert over the slanted path), so the lower part of a blade sinks into shade, more
+//    with a low sun and in thick grass. A little always gets through the gaps.
+//  - Sky light: the deeper, the less sky shows between the blades overhead.
+// `depth`: meters below the top of the grass, `density`: 0...1 how thick it is there,
+// `sunHeight`: the sun direction's y. Returns x: sunlight reaching the point, y: sky visibility.
+float2 grassSelfShadow(float depth, float density, float sunHeight) {
+    float path = depth / max(sunHeight, 0.15f);
+    float sunReach = lerp(0.2f, 1.0f, exp(-path * 3.0f * density));
+    float sky = 1.0f - 0.55f * saturate(depth / 0.45f) * lerp(0.5f, 1.0f, density);
+    return float2(sunReach, sky);
+}
+
+// Bit-packing helpers (four 0...1 values in a uint, 8 bits each).
+uint pack4(float4 v) {
+    uint4 b = uint4(round(saturate(v) * 255.0f));
+    return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+}
+float4 unpack4(uint p) {
+    return float4(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, p >> 24u) / 255.0f;
+}
+
+// Nearest clump center around xz (Voronoi over a jittered grid of `size` m cells).
+// xy: the center, z: distance to it, w: unused.
+float4 nearestClump(float2 xz, float size, out int2 clumpCell) {
+    int2 c = int2(floor(xz / size));
+    float best = 1e9f;
+    float2 center = xz;
+    clumpCell = c;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            int2 k = c + int2(x, y);
+            float2 q = (float2(k) + 0.15f + hash4(k, 5150u).xy * 0.7f) * size;
+            float d = distance(xz, q);
+            if (d < best) { best = d; center = q; clumpCell = k; }
+        }
+    }
+    return float4(center, best, 0.0f);
+}
+
 // One thread per cell of a grid centered on (and snapped to) the camera, so blades keep their
 // place in the world as the camera moves. `layer`: x cell size, y cells per side, z inner radius,
-// w outer radius. Two layers: fine blades near the camera, sparser wider ones further o.
+// w outer radius (negative for the last layer). Three layers: dense, finely curved blades near the camera, fewer, wider and
+// simpler ones further out. Neighboring layers cross-fade (by dropping blades at random) over a
+// band at their shared radius, so there's no ring where the density changes.
 [shader("compute")] [numthreads(16, 16, 1)]
 void grass_generate(uint2 gid : SV_DispatchThreadID) {
     uint n = uint(layer.y);
@@ -201,10 +289,25 @@ void grass_generate(uint2 gid : SV_DispatchThreadID) {
     float3 cam = u.cameraPosition.xyz;
     int2 wc = int2(floor(cam.xz / cellSize)) + int2(gid) - int2(n / 2);
     float4 r = hash4(wc, uint(cellSize * 1000.0f));
+    float4 r2 = hash4(wc, 77u + uint(cellSize * 1000.0f));
     float2 xz = (float2(wc) + r.xy) * cellSize;
     float d = distance(xz, cam.xz);
     float halfSize = u.terrain.x, cell = u.terrain.y;
-    if (d < layer.z || d > layer.w || any(abs(xz) > halfSize - 2.0f)) return;
+    // `layer.w` is negative for the last layer, whose blades shrink into the ground instead.
+    bool last = layer.w < 0.0f;
+    float inner = layer.z, outer = abs(layer.w);
+    // Cross-fade over ±20% of each shared radius: this layer's share rises across its inner
+    // radius and falls across its outer one, as the neighbor's does the other way.
+    float bandIn = inner * 0.2f, bandOut = last ? 0.0f : outer * 0.2f;
+    if (d < inner - bandIn || d > outer + bandOut || any(abs(xz) > halfSize - 2.0f)) return;
+    float keep = inner > 0.0f ? smoothstep(inner - bandIn, inner + bandIn, d) : 1.0f;
+    if (!last) keep *= 1.0f - smoothstep(outer - bandOut, outer + bandOut, d);
+
+    // Clumps: blades lean towards their clump's center a little and share its character.
+    int2 clumpCell;
+    float4 clump = nearestClump(xz, 1.1f, clumpCell);
+    float4 cr = hash4(clumpCell, 911u);
+    xz = lerp(xz, clump.xy, 0.15f);
 
     float h = groundHeight(xz, halfSize, cell, heightMap);
     float3 nrm = groundNormal(xz, halfSize, cell, heightMap);
@@ -213,71 +316,123 @@ void grass_generate(uint2 gid : SV_DispatchThreadID) {
     // Same rules as the grass material: not on steep rock, not up in the snow, not on the beach.
     float density = (1.0f - smoothstep(0.16f, 0.30f, slope)) * (1.0f - smoothstep(125.0f, 150.0f, h))
                   * smoothstep(water + 3.5f, water + 6.0f, h);
-    // Thicker and thinner patches.
+    // Fuller and thinner areas, and the odd parting between clumps.
     float patches = noise.SampleLevel(linearRepeat, float3(xz / 40.0f, 0.27f), 0.0f).r;
-    density *= 0.35f + 0.65f * smoothstep(0.6f, 0.85f, patches);
-    if (r.z > density) return;
+    density *= 0.7f + 0.3f * smoothstep(0.55f, 0.85f, patches);
+    density *= 1.0f - 0.35f * smoothstep(0.35f, 0.55f, clump.z / 1.1f);
+    if (r.z > density * keep) return;
 
-    float3 root = float3(xz.x, h, xz.y);
+    float3 root = float3(xz.x, h - 0.02f, xz.y);
     if (outsideView(root + float3(0, 0.4f, 0), u.viewProjection, 1.15f)) return;
 
-    // Blades shrink to nothing at the outer edge, so the field fades into the ground texture.
-    float fade = 1.0f - smoothstep(layer.w * 0.7f, layer.w, d);
-    float height = lerp(0.3f, 0.8f, r.w) * (0.6f + 0.4f * density) * fade;
+    // Blades shrink into the ground at the outer edge of the last layer.
+    float fade = last ? 1.0f - smoothstep(outer * 0.7f, outer, d) : 1.0f;
+    float clumpHeight = lerp(0.65f, 1.3f, cr.x);
+    float height = lerp(0.28f, 0.62f, r.w) * clumpHeight * (0.65f + 0.35f * density) * fade;
     if (height < 0.03f) return;
 
     uint index = atomicAdd(grassArgs, 1, 1u);
     if (index >= maxBlades) return;
-    float4 r2 = hash4(wc, 77u);
-    // Color variation: mostly per patch (a few meters across), a little per blade, so the field
-    // shows lusher and drier areas instead of uniform salt-and-pepper noise.
-    float tint = noise.SampleLevel(linearRepeat, float3(xz / 14.0f, 0.61f), 0.0f).g;
-    float variation = saturate(lerp(r2.y, smoothstep(0.3f, 0.8f, tint), 0.6f));
-    blades[index].base = float4(root, height);
-    blades[index].shape = float4(r2.x * 2.0f * M_PI_F, cellSize * 0.35f, variation, r2.z * 6.28f);
+
+    // The ground's color here, exactly as the terrain shader computes it for its grass.
+    float macro = noise.SampleLevel(linearRepeat, float3(xz / 230.0f, 0.37f), 0.0f).r;
+    float macro2 = noise.SampleLevel(linearRepeat, float3(xz / 61.0f, 0.71f), 0.0f).r;
+    float3 ground = MEADOW_ALBEDO * meadowShade(h, macro, macro2) * forestFloor(forestDensity(h, slope, water, xz, noise));
+
+    // Facing: mostly the clump's own direction, so blades in a tuft lean together; leaning out
+    // from the center for the blades at its edge.
+    float2 out2 = xz - clump.xy;
+    float outward = atan2(out2.y, out2.x);
+    float facing = lerp(cr.y * 2.0f * M_PI_F, outward, smoothstep(0.2f, 0.7f, clump.z)) + (r2.x - 0.5f) * 1.6f;
+    // Color variation: per clump and a little per blade.
+    float variation = saturate(lerp(r2.y, cr.z, 0.7f));
+
+    Blade b;
+    b.base = float4(root, height);
+    b.facing = facing;
+    b.width = cellSize * 0.24f * lerp(0.8f, 1.2f, r2.w);
+    b.color = pack4(float4(sqrt(ground * 2.0f), variation));   // sqrt: more precision for dark colors
+    // Lean of the tip (0...1 → 5°...45°), grass density here (for the self-shadowing), sway phase, clump shade.
+    b.params = pack4(float4(saturate(cr.w * 0.6f + r2.z * 0.4f), density, r2.z, cr.x));
+    blades[index] = b;
 }
 
 struct GrassOut {
     float4 position : SV_Position;
     float3 worldPos;
     float3 normal;
-    float t;              // 0 at the root, 1 at the tip
-    float variation;
+    float t;               // 0 at the root, 1 at the tip
+    nointerpolation float3 ground;
+    nointerpolation float4 variation;   // x: color variation, y: clump shade, z: grass density, w: height (m)
 };
 
-// 7 vertices as a triangle strip: three tapering segments and a pointed tip.
+// The blade's cubic Bézier curve: point and tangent at t.
+void bezier(float3 p0, float3 p1, float3 p2, float3 p3, float t, out float3 p, out float3 tangent) {
+    float s = 1.0f - t;
+    p = s * s * s * p0 + 3.0f * s * s * t * p1 + 3.0f * s * t * t * p2 + t * t * t * p3;
+    tangent = 3.0f * s * s * (p1 - p0) + 6.0f * s * t * (p2 - p1) + 3.0f * t * t * (p3 - p2);
+}
+
+// Triangle strip of 2 × bladeSegments + 1 vertices: pairs across the blade up the curve, then the tip.
 [shader("vertex")]
 GrassOut grass_vertex(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     GrassOut o;
     if (iid >= maxBladesDrawn) { o.position = float4(2, 2, 2, 1); return o; }
-    GrassBlade b = bladesIn[iid];
-    float t = vid == 6 ? 1.0f : float(vid / 2) / 3.0f;
-    float side = vid == 6 ? 0.0f : ((vid & 1) != 0 ? 1.0f : -1.0f);
+    Blade b = bladesIn[iid];
+    float4 params = unpack4(b.params);
+    uint segments = bladeSegments;
+    float t = vid >= 2u * segments ? 1.0f : float(vid / 2u) / float(segments);
+    float side = vid >= 2u * segments ? 0.0f : ((vid & 1u) != 0u ? 1.0f : -1.0f);
 
-    float a = b.shape.x;
-    float3 right = float3(cos(a), 0.0f, sin(a));
+    float3 right = float3(cos(b.facing), 0.0f, sin(b.facing));
     float3 forward = float3(-right.z, 0.0f, right.x);
+    float3 up = float3(0, 1, 0);
     float height = b.base.w;
+    float3 p0 = b.base.xyz;
+
+    // Rest shape: upright at the root, the tip leaning forward by 5°...45°, and the middle bowed.
+    float lean = lerp(0.09f, 0.8f, params.x);
+    float3 tip = up * cos(lean) + forward * sin(lean);
+    float bow = lerp(0.1f, 0.35f, frac(b.facing * 7.31f));   // random per blade
+
+    // Wind: gusts rolling across the field plus each blade's own sway push the tip downwind; the
+    // tip then drops so the blade keeps its length, and the middle follows half as far.
     float time = u.cameraPosition.w;
     float2 windDir = u.wind.xy;
+    float gust = vertexNoise.SampleLevel(linearRepeat, float3((p0.xz - windDir * time * 4.0f) / 25.0f, 0.5f), 0.0f).r;
+    float phase = params.z * 6.2832f;
+    float sway = 0.5f + 0.5f * sin(time * 1.9f + phase + dot(p0.xz, windDir) * 0.35f);
+    float flutter = sin(time * 7.0f + phase * 3.0f) * 0.04f;
+    float push = (0.12f + sway * 0.25f + saturate((gust - 0.55f) * 2.5f) * 0.8f) * u.wind.z + flutter;
+    float3 wind3 = float3(windDir.x, 0.0f, windDir.y);
+    float3 chord = normalize(tip + wind3 * push);
 
-    // Wind: gusts rolling across the field, plus each blade's own slow sway.
-    float gust = vertexNoise.SampleLevel(linearRepeat, float3((b.base.xz - windDir * time * 4.0f) / 25.0f, 0.5f), 0.0f).r;
-    float sway = 0.5f + 0.5f * sin(time * 1.8f + b.shape.w + dot(b.base.xz, windDir) * 0.35f);
-    float bend = (0.15f + (sway * 0.3f + saturate((gust - 0.6f) * 3.0f)) * u.wind.z) * t * t;
+    float3 p3 = p0 + chord * height;
+    float3 p1 = p0 + up * height * 0.35f;
+    float3 p2 = p0 + (up * 0.7f + chord * 0.2f) * height + (forward + wind3 * push * 0.5f) * bow * height;
 
-    float3 p = b.base.xyz;
-    p += float3(0, 1, 0) * t * height * (1.0f - 0.3f * bend);
-    p += right * side * b.shape.y * (1.0f - 0.85f * t);
-    p += float3(windDir.x, 0.0f, windDir.y) * bend * height + forward * 0.2f * height * t * t;
+    float3 p, tangent;
+    bezier(p0, p1, p2, p3, t, p, tangent);
+    tangent = normalize(tangent);
+
+    // Width: a narrow base, widest a little way up, then tapering slowly to the point.
+    float width = b.width * pow(saturate(1.0f - t), 0.6f) * smoothstep(-0.4f, 0.15f, t);
+    // Seen edge-on a blade would thin to nothing and flicker: widen it a little as it turns away.
+    float3 toCamera = normalize(u.cameraPosition.xyz - p0);
+    float edgeOn = 1.0f - abs(dot(normalize(cross(tangent, right)), toCamera));
+    width *= 1.0f + 0.6f * edgeOn * edgeOn;
+    p += right * side * width;
 
     o.position = mul(u.viewProjection, float4(p, 1.0f));
     o.worldPos = p;
-    // Blades are folded along their midrib: tilting the normal across the width rounds the shading
-    // instead of lighting each blade as one flat card.
-    o.normal = normalize(forward + float3(0, 0.6f, 0) + float3(windDir.x, 0, windDir.y) * bend + right * side * 0.5f);
+    // The face points forward, bending upwards with the blade; tilting it across the width rounds
+    // the shading as if the blade were folded along its midrib.
+    float3 n = normalize(cross(right, tangent));
+    o.normal = normalize(n + right * side * 0.45f + up * 0.25f);
     o.t = t;
-    o.variation = b.shape.z;
+    float4 color = unpack4(b.color);
+    o.ground = color.rgb * color.rgb * 0.5f;
+    o.variation = float4(color.a, params.w, params.y, height);
     return o;
 }
 
@@ -287,49 +442,93 @@ float4 grass_fragment(GrassOut i, bool frontFacing : SV_IsFrontFace) : SV_Target
     // whole vector would also point its upward tilt into the ground and turn the blade black.
     float3 n = normalize(i.normal);
     if (!frontFacing) n.xz = -n.xz;
-    float3 root = lerp(float3(0.17f, 0.24f, 0.08f), float3(0.24f, 0.29f, 0.11f), i.variation);
-    float3 tip = lerp(float3(0.32f, 0.42f, 0.17f), float3(0.44f, 0.45f, 0.23f), i.variation * i.variation * i.variation);
-    // The driest patches have straw-colored tips.
-    float3 straw = float3(0.52f, 0.48f, 0.28f);
-    tip = lerp(tip, straw, smoothstep(0.75f, 1.0f, i.variation) * smoothstep(0.5f, 1.0f, i.t));
-    float3 albedo = srgbToLinear(lerp(root, tip, i.t));
-    float occlusion = lerp(0.35f, 1.0f, i.t);   // the base of a blade is shaded by its neighbors
-    float3 c = shadeVegetation(i.worldPos, n, albedo, occlusion, 0.6f, 0.0f, 0.12f, 0.0f, u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
+    // The ground's own color at the root, lighter and a touch yellower towards the tip (younger,
+    // thinner tissue); per clump a little lusher or drier, and straw-colored tips in the driest.
+    float v = i.variation.x;
+    float3 tipTint = lerp(float3(1.05f, 1.18f, 1.0f), float3(1.3f, 1.2f, 0.85f), v * v);
+    float3 albedo = i.ground * lerp(float3(0.8f), tipTint, smoothstep(0.0f, 1.0f, i.t));
+    albedo *= lerp(0.85f, 1.12f, i.variation.y);
+    float3 straw = MEADOW_ALBEDO * float3(2.4f, 1.6f, 1.3f);
+    albedo = lerp(albedo, straw, smoothstep(0.8f, 1.0f, v) * smoothstep(0.4f, 1.0f, i.t) * 0.7f);
+    // Shade from the blades around it (no shadow map, see grassSelfShadow). The ground's own
+    // occlusion (hollows, slopes) comes in through the terrain lighting in shadeVegetation.
+    float2 self = grassSelfShadow((1.0f - i.t) * i.variation.w, i.variation.z, normalize(u.sunDirection.xyz).y);
+    float3 c = shadeVegetation(i.worldPos, n, albedo, self.y, 0.35f, 0.0f, 0.1f, 0.0f, self.x,
+                               u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
     return float4(c, 1.0f);
 }
 
 // ===========================================================================
-// Trees (conifers), placed once at startup
+// Trees and bushes, placed once at startup (again when the tree editor changes the types)
 // ===========================================================================
 
+// Two layers: the canopy (trees, one candidate per 4.5 m cell) and the understory (bushes, one
+// per 3 m cell, so they grow between and under the trees rather than competing for their
+// cells). The types of a layer share its candidates: each type's chance there is its habitat
+// weights (TreeType.habitat) times the kind of ground, and a candidate takes one type in
+// proportion to those chances. With the default weights (glTF or procedural trees) this is the
+// old rule: forest × 0.85 plus a few lone trees.
 [shader("compute")] [numthreads(16, 16, 1)]
-void trees_generate(uint2 gid : SV_DispatchThreadID) {
-    const float spacing = 4.5f;
+void trees_generate(uint3 gid : SV_DispatchThreadID) {
+    uint layerIndex = gid.z;
+    float spacing = layerIndex == 0u ? 4.5f : 3.0f;
     float halfSize = u.terrain.x, cell = u.terrain.y;
     uint n = uint(2.0f * halfSize / spacing);
     if (gid.x >= n || gid.y >= n) return;
-    float4 r = hash4(int2(gid), 991u);
-    float2 xz = (float2(gid) + 0.15f + r.xy * 0.7f) * spacing - halfSize;
+    float4 r = hash4(int2(gid.xy), layerIndex == 0u ? 991u : 4711u);
+    float2 xz = (float2(gid.xy) + 0.15f + r.xy * 0.7f) * spacing - halfSize;
     float h = groundHeight(xz, halfSize, cell, heightMap);
     float slope = 1.0f - groundNormal(xz, halfSize, cell, heightMap).y;
     float water = u.sunDirection.w;
     float forest = forestDensity(h, slope, water, xz, noise);
-    // A few lone trees outside the forests too.
-    float lone = 0.012f * (1.0f - smoothstep(0.1f, 0.2f, slope)) * smoothstep(water + 5.0f, water + 9.0f, h)
+    float edge = forestEdge(h, slope, water, xz, noise);
+    // Open grassland: the rules of the grass (not on rock, snow or the beach), outside the
+    // forests, and in loose groups rather than evenly sprinkled.
+    float meadow = (1.0f - smoothstep(0.16f, 0.30f, slope)) * (1.0f - smoothstep(125.0f, 150.0f, h))
+                 * smoothstep(water + 3.5f, water + 6.0f, h) * (1.0f - smoothstep(0.05f, 0.3f, forest));
+    meadow *= smoothstep(0.4f, 0.7f, noise.SampleLevel(linearRepeat, float3(xz / 45.0f, 0.37f), 0.0f).g);
+    // Any gentle, dry ground below the tree line (lone trees).
+    float open = (1.0f - smoothstep(0.1f, 0.2f, slope)) * smoothstep(water + 5.0f, water + 9.0f, h)
                * (1.0f - smoothstep(110.0f, 130.0f, h));
-    if (r.z > forest * 0.85f + lone) return;
+    float4 ground = float4(forest, edge, meadow, open);
+
+    float total = 0.0f;
+    for (uint t = 0; t < typeCount; t++)
+        if (uint(treeTypes[t].extra.x) == layerIndex) total += dot(treeTypes[t].habitat, ground);
+    if (r.z >= total) return;
+    uint type = 0;
+    float sum = 0.0f;
+    for (uint t = 0; t < typeCount; t++) {
+        if (uint(treeTypes[t].extra.x) != layerIndex) continue;
+        sum += dot(treeTypes[t].habitat, ground);
+        type = t;
+        if (r.z < sum) break;
+    }
 
     // Each tree type has its own block of `maxTrees` slots and its own indirect draw arguments
     // (5 words each, the layout of an indexed draw; the instance count is the second word).
-    float4 r2 = hash4(int2(gid), 1337u);
-    uint type = min(uint(r2.w * float(typeCount)), typeCount - 1u);
+    float4 r2 = hash4(int2(gid.xy), layerIndex == 0u ? 1337u : 2029u);
     uint index = atomicAdd(treeArgs, type * 5u + 1u, 1u);
     if (index >= maxTrees) return;
     index += type * maxTrees;
-    // Mesh trees are about 9 m tall as modeled; the procedural conifer about 13.5 m.
-    float2 sizeRange = typeCount > 1u ? float2(0.85f, 1.35f) : float2(0.7f, 1.35f);
-    trees[index].base = float4(xz.x, h - (typeCount > 1u ? 0.15f : 0.3f), xz.y, lerp(sizeRange.x, sizeRange.y, r.w));
-    trees[index].shape = float4(r2.x * 6.28f, r2.y, r2.z * 6.28f, 0.0f);
+    TreeType ti = treeTypes[type];
+    trees[index].base = float4(xz.x, h - ti.size.z, xz.y, lerp(ti.size.x, ti.size.y, r.w));
+    trees[index].shape = float4(r2.x * 6.28f, r2.y, r2.z * 6.28f, float(type));
+}
+
+// Trees planted by hand (the editor's "Plant" button, the snapshot lineup): per specimen
+// x, z, type and scale. Set on the ground like the scattered ones, at the end of their type's block.
+[shader("compute")] [numthreads(64, 1, 1)]
+void trees_plant(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x >= specimenCount) return;
+    float4 sp = specimens[gid.x];
+    uint type = min(uint(sp.z), typeCount - 1u);
+    float h = groundHeight(sp.xy, u.terrain.x, u.terrain.y, heightMap);
+    uint index = atomicAdd(treeArgs, type * 5u + 1u, 1u);
+    if (index >= maxTrees) return;
+    float4 r = hash4(int2(int(gid.x), int(type)), 55u);
+    trees[type * maxTrees + index].base = float4(sp.x, h - treeTypes[type].size.z, sp.y, sp.w);
+    trees[type * maxTrees + index].shape = float4(r.x * 6.28f, 0.5f, r.z * 6.28f, float(type));
 }
 
 // Whether a sphere is at least partly inside a view: tested against the six planes of its
@@ -345,9 +544,15 @@ bool sphereInView(float3 center, float radius, float4x4 m) {
 
 // Per frame: copies the trees inside each view into that view's list (culledTrees), counting them in
 // its draw arguments. Views: camera, then the shadow cascades. A tree is kept if its bounding sphere
-// is inside the view.
-// info: x slots per type, y tree types, z views, w 1 = mesh trees (else the procedural conifer).
-struct CullViews { float4x4 m[4]; };   // camera, then the shadow cascades
+// is inside the view (and within its type's draw distance). Types with several meshes (levels of
+// detail) have a list per mesh: the full one near the camera, simpler ones from the type's LOD
+// distances on (decided by the distance to the camera in every view, so a tree's shadow comes
+// from the mesh that is drawn).
+// info: x slots per type, y tree types, z views, w meshes per type (1 or 3).
+struct CullViews {
+    float4x4 m[4];   // camera, then the shadow cascades
+    float4 camera;   // xyz: camera position
+};
 
 StructuredBuffer<Tree> placedTrees : register(t0);
 RWStructuredBuffer<Tree> culled : register(u1);
@@ -360,14 +565,18 @@ void trees_cull(uint2 gid : SV_DispatchThreadID) {
     uint type = gid.y, slot = gid.x, capacity = info.x, types = info.y;
     if (type >= types || slot >= placed[type * 5u + 1u]) return;
     Tree tree = placedTrees[type * capacity + slot];
+    TreeType ti = treeTypes[type];
     float s = tree.base.w;
-    // Mesh trees: ~9 m tall, ~2.8 m crown radius. Procedural conifer: ~13.5 m tall, ~3 m radius.
-    // A little extra for the sway.
-    float3 center = tree.base.xyz + float3(0.0f, (info.w == 1u ? 4.5f : 6.75f) * s, 0.0f);
-    float radius = (info.w == 1u ? 5.8f : 7.6f) * s;
+    float3 center = tree.base.xyz + float3(0.0f, ti.shape.x * 0.5f * s, 0.0f);
+    float radius = ti.shape.w * s;
+    float dist = distance(center, views.camera.xyz);
+    if (ti.size.w > 0.0f && dist > ti.size.w + radius) return;
+    uint lods = info.w, parts = types * lods;
+    uint level = dist > ti.extra.z ? 2u : (dist > ti.extra.y ? 1u : 0u);
+    uint part = type * lods + min(level, lods - 1u);
     for (uint v = 0; v < info.z; v++) {
         if (!sphereInView(center, radius, views.m[v])) continue;
-        uint list = v * types + type;
+        uint list = v * parts + part;
         uint index = atomicAdd(treeArgs, list * 5u + 1u, 1u);
         culled[list * capacity + index] = tree;
     }
@@ -517,14 +726,14 @@ float4 tree_fragment(TreeOut i) : SV_Target {
         occlusion = 0.35f;
     }
     float3 c = shadeVegetation(i.worldPos, n, albedo, occlusion, translucency, i.foliage * 0.45f, 0.0f,
-                               i.foliage * lerp(0.12f, 0.3f, i.radial),
+                               i.foliage * lerp(0.12f, 0.3f, i.radial), 1.0f,
                                u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
     return float4(c, 1.0f);
 }
 
 // ===========================================================================
-// Mesh trees (loaded from glTF by MeshAssets.swift), drawn instead of the procedural conifer
-// when the models are found. Same instance data (Tree) and lighting as above.
+// Mesh trees: the generated types (vegetation/TreeGenerator), or the glTF models when there are
+// none, drawn instead of the procedural conifer. Same instance data (Tree) and lighting as above.
 // ===========================================================================
 
 
@@ -536,9 +745,9 @@ struct TreeMeshOut {
     float2 uv;
     float heightFraction;
     float variation;
+    nointerpolation uint type;
 };
 
-static const float treeMeshHeight = 9.0f;   // about the models' height (m) before scaling
 // Leaf card and bark: anisoRepeat (mipmapped, 4× anisotropic).
 
 // The texture's left part is a leaf card (cut out by alpha), the right strip is bark.
@@ -555,9 +764,15 @@ float leafAlpha(Texture2D<float4> tex, float2 uv, float a) {
 TreeMeshOut tree_mesh_vertex(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     Tree tree = treeInstances[iid];
     MeshVertex v = vertices[vid];
+    uint type = uint(tree.shape.w);
+    TreeType ti = treeTypes[type];
     float s = tree.base.w;
+    // Types with a draw distance (small bushes) shrink away towards it instead of popping out.
+    if (ti.size.w > 0.0f)
+        s *= 1.0f - smoothstep(ti.size.w * 0.8f, ti.size.w, distance(tree.base.xyz, u.cameraPosition.xyz));
     float3 local = float3(v.position), normal = float3(v.normal);
-    float3 crown = local - float3(0.0f, treeMeshHeight * 0.6f, 0.0f);
+    // From the middle of the crown, in crown radii (1 at its outside).
+    float3 crown = (local - float3(0.0f, ti.shape.y, 0.0f)) / ti.shape.z;
 
     float rot = tree.shape.x;
     float2x2 Rm = float2x2(float2(cos(rot), sin(rot)), float2(-sin(rot), cos(rot)));
@@ -566,7 +781,7 @@ TreeMeshOut tree_mesh_vertex(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     crown.xz = mul(crown.xz, Rm);
 
     // Whole tree sways, more towards the top; leaves flutter a little on their own.
-    float heightFraction = saturate(local.y / treeMeshHeight);
+    float heightFraction = saturate(local.y / ti.shape.x);
     float time = u.cameraPosition.w;
     float sway = sin(time * 0.9f + tree.shape.z) * 0.12f * u.wind.z * heightFraction * heightFraction;
     float leaf = isLeaf(v.uv) ? 1.0f : 0.0f;
@@ -581,6 +796,7 @@ TreeMeshOut tree_mesh_vertex(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.uv = v.uv;
     o.heightFraction = heightFraction;
     o.variation = tree.shape.y;
+    o.type = type;
     return o;
 }
 
@@ -592,17 +808,20 @@ float4 tree_mesh_fragment(TreeMeshOut i, bool front : SV_IsFrontFace) : SV_Targe
 
     float3 n = normalize(i.normal);
     if (!front) n = -n;   // leaf cards are two-sided
-    float3 albedo = srgbToLinear(tex.rgb);
+    // The generated types color the shared atlas with their own leaf and bark colors (white for
+    // the glTF models, whose texture is already colored).
+    TreeType ti = treeTypes[i.type];
+    float3 albedo = srgbToLinear(tex.rgb * (leaf ? ti.leafTint.rgb : ti.barkTint.rgb));
     float occlusion, translucency = 0.0f, wrap = 0.0f, leak = 0.0f;
     if (leaf) {
         // A crown is a rough ball of leaves: bend the flat cards' normals outwards from its middle,
         // so it's lit as a volume instead of a scatter of random flat planes.
-        float3 outward = normalize(i.crown + float3(0.0f, 0.5f, 0.0f));
+        float3 outward = normalize(i.crown + float3(0.0f, 0.125f, 0.0f));
         n = normalize(n * 0.5f + outward);
         // Per tree: a little more blue-green or yellow-green.
         albedo *= lerp(float3(0.85f, 1.0f, 0.95f), float3(1.1f, 1.02f, 0.8f), i.variation);
         // Deep inside the crown and low down, little skylight gets i.
-        float depth = saturate(length(i.crown) / 4.0f);
+        float depth = saturate(length(i.crown));
         occlusion = lerp(0.45f, 1.0f, depth) * lerp(0.7f, 1.0f, i.heightFraction);
         translucency = 0.5f;
         wrap = 0.45f;
@@ -610,7 +829,7 @@ float4 tree_mesh_fragment(TreeMeshOut i, bool front : SV_IsFrontFace) : SV_Targe
     } else {
         occlusion = 0.4f;
     }
-    float3 c = shadeVegetation(i.worldPos, n, albedo, occlusion, translucency, wrap, 0.0f, leak,
+    float3 c = shadeVegetation(i.worldPos, n, albedo, occlusion, translucency, wrap, 0.0f, leak, 1.0f,
                                u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
     return float4(c, 1.0f);
 }
@@ -657,8 +876,7 @@ void grass_mesh_generate(uint2 gid : SV_DispatchThreadID) {
     float reedPatch = noise.SampleLevel(linearRepeat, float3(xz / 22.0f, 0.43f), 0.0f).g;
     float reeds = smoothstep(water - 0.6f, water - 0.2f, h) * (1.0f - smoothstep(water + 1.5f, water + 2.5f, h))
                 * (1.0f - smoothstep(0.12f, 0.22f, slope)) * smoothstep(0.55f, 0.7f, reedPatch);
-    // Grass: the same rules as the grass material and the blades (not on rock, snow or the beach),
-    // with thicker and thinner patches.
+    // Flowers: the same rules as the grass material and the blades (not on rock, snow or the beach).
     float density = (1.0f - smoothstep(0.16f, 0.30f, slope)) * (1.0f - smoothstep(125.0f, 150.0f, h))
                   * smoothstep(water + 3.5f, water + 6.0f, h);
     float patches = noise.SampleLevel(linearRepeat, float3(xz / 40.0f, 0.27f), 0.0f).r;
@@ -671,15 +889,16 @@ void grass_mesh_generate(uint2 gid : SV_DispatchThreadID) {
         // Color variation as for the blades: mostly per patch, a little per clump.
         float tint = noise.SampleLevel(linearRepeat, float3(xz / 14.0f, 0.61f), 0.0f).g;
         float variation = saturate(lerp(r2.y, smoothstep(0.3f, 0.8f, tint), 0.6f));
-        // Wildflowers in meadow patches (each patch mostly one kind), dry grass in the dry patches.
         float flowerPatch = noise.SampleLevel(linearRepeat, float3(xz / 35.0f, 0.13f), 0.0f).b;
         float flowerKind = noise.SampleLevel(linearRepeat, float3(xz / 70.0f, 0.89f), 0.0f).r;
+        // The grass itself is Bézier blades (grass_generate); the clump models add the wildflowers
+        // in meadow patches (each patch mostly one kind) and seed heads in the dry ones.
         if (r2.w < smoothstep(0.6f, 0.8f, flowerPatch) * 0.6f && h < 110.0f) {
             type = flowerKind < 0.45f ? flowersYellow : (flowerKind < 0.6f ? flowersBlue : flowersOrange);
-        } else if (variation > 0.72f) {
-            type = r2.w < 0.6f ? grassDry : grassSeeds;
+        } else if (variation > 0.8f && r2.w < 0.25f) {
+            type = grassSeeds;
         } else {
-            type = r2.w < 0.45f ? grassGreenA : (r2.w < 0.85f ? grassGreenB : grassTall);
+            return;
         }
     } else {
         return;
@@ -763,15 +982,16 @@ float4 grass_mesh_fragment(GrassMeshOut i, bool front : SV_IsFrontFace) : SV_Tar
     // Back faces: turn the normal towards the viewer sideways only (as for the blades).
     float3 n = normalize(i.normal);
     if (!front) n.xz = -n.xz;
+    // Near the root the clump takes the meadow's color, so it grows out of the grass around it.
+    float3 albedo = srgbToLinear(tex.rgb) * float3(0.85f, 0.92f, 0.85f);
+    albedo = lerp(MEADOW_ALBEDO, albedo, smoothstep(0.0f, 0.45f, i.t));
     // Per patch: a touch lusher or drier.
-    float3 albedo = srgbToLinear(tex.rgb) * lerp(float3(0.9f, 1.02f, 0.9f), float3(1.08f, 1.0f, 0.82f), i.variation);
-    float occlusion = lerp(0.35f, 1.0f, saturate(i.t * 1.5f));   // the base of a clump is shaded by itself
-    float3 c = shadeVegetation(i.worldPos, n, albedo, occlusion, 0.4f, 0.0f, 0.05f, 0.0f,
+    albedo *= lerp(float3(0.9f, 1.02f, 0.9f), float3(1.1f, 1.0f, 0.8f), i.variation);
+    // Shaded inside like the blades around it (the clumps are ~0.5 m tall where they meet the grass).
+    float2 self = grassSelfShadow(saturate(0.55f - i.t * 0.6f), 0.8f, normalize(u.sunDirection.xyz).y);
+    // Translucency kept low: more made the clumps glow about twice as bright as the ground they stand on.
+    float3 c = shadeVegetation(i.worldPos, n, albedo, self.y, 0.25f, 0.0f, 0.05f, 0.0f, self.x,
                                u, cloudShadow, skyView, terrainLighting, shadows, shadowMap);
     return float4(c, 1.0f);
 }
 
-[shader("fragment")]
-void grass_mesh_shadow_fragment(GrassMeshOut i) {
-    if (cardAlpha(shadowCards, i.uv, shadowCards.Sample(anisoClamp, i.uv).a) < 0.4f) discard;
-}

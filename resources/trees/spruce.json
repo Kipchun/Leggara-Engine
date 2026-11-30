@@ -1,0 +1,97 @@
+{
+  "name": "Spruce",
+  "seed": 3,
+  "leafColor": [0.17, 0.27, 0.17],
+  "barkColor": [0.36, 0.31, 0.28],
+  "placement": {
+    "layer": 0,
+    "forest": 0.25,
+    "edge": 0.02,
+    "meadow": 0,
+    "open": 0.003,
+    "minScale": 0.75,
+    "maxScale": 1.2,
+    "maxDistance": 0,
+    "lodDistance": 60
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "trunk",
+      "name": "Trunk",
+      "parent": 0,
+      "params": {
+        "height": 15,
+        "radius": 0.3,
+        "taper": 0.05,
+        "flare": 0.4,
+        "lean": 1.5,
+        "gravity": 0,
+        "segments": 10,
+        "sides": 7,
+        "bark": 2
+      }
+    },
+    {
+      "id": 2,
+      "kind": "branches",
+      "name": "Whorls",
+      "parent": 1,
+      "params": {
+        "count": 45,
+        "start": 0.1,
+        "end": 0.99,
+        "whorl": 5,
+        "rotation": 36,
+        "angle": 85,
+        "angleVariation": 8,
+        "angleFalloff": -0.4,
+        "length": 0.3,
+        "profile": 0,
+        "radius": 0.35,
+        "taper": 0.15,
+        "gravity": 0.7,
+        "upward": 0.25,
+        "randomness": 0.25,
+        "segments": 3,
+        "sides": 3
+      }
+    },
+    {
+      "id": 3,
+      "kind": "leaves",
+      "name": "Needle sprays",
+      "parent": 2,
+      "params": {
+        "count": 9,
+        "start": 0.15,
+        "end": 1,
+        "size": 1.4,
+        "sizeVariation": 0.25,
+        "style": 1,
+        "angle": 40,
+        "facing": 0.35,
+        "cross": 2,
+        "tipCluster": 0.2
+      }
+    },
+    {
+      "id": 4,
+      "kind": "leaves",
+      "name": "Leader",
+      "parent": 1,
+      "params": {
+        "count": 3,
+        "start": 0.9,
+        "end": 1,
+        "size": 0.9,
+        "sizeVariation": 0.2,
+        "style": 1,
+        "angle": 10,
+        "facing": 0,
+        "cross": 2,
+        "tipCluster": 0.5
+      }
+    }
+  ]
+}

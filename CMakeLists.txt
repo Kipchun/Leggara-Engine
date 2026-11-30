@@ -174,7 +174,9 @@ add_executable(leggara
     cpp/app/main.cpp
     cpp/app/Snapshot.cpp
     cpp/app/StbImpl.cpp
+    cpp/app/TreeEditor.cpp
     cpp/assets/Assets.cpp
+    cpp/assets/Json.cpp
     cpp/assets/MeshAssets.cpp
     cpp/assets/TerrainTextures.cpp
     cpp/sim/Camera.cpp
@@ -182,6 +184,8 @@ add_executable(leggara
     cpp/sim/Weather.cpp
     cpp/sim/Atmosphere.cpp
     cpp/renderer/Renderer.cpp
+    cpp/vegetation/TreeGraph.cpp
+    cpp/vegetation/TreeGenerator.cpp
     cpp/gpu/Gpu.cpp
     cpp/gpu/GpuImGui.cpp)
 set_target_properties(leggara PROPERTIES OUTPUT_NAME LeggaraEngine)

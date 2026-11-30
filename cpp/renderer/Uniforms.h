@@ -90,6 +90,17 @@ struct VegetationUniforms {
     float4 wind;             // xy: wind direction, z: wind strength, w: haze density
 };
 
+/// `TreeType` in Shaders/Vegetation.slang: what the placement, culling and drawing of a tree
+/// type need to know about it (one per type, in a buffer indexed by the type).
+struct TreeTypeInfo {
+    float4 shape;      // x: height (m), y: height of the crown's middle, z: crown radius, w: bounding radius around (0, x / 2, 0)
+    float4 leafTint;   // rgb: leaf color (sRGB), multiplied with the leaf texture
+    float4 barkTint;   // rgb: bark color (sRGB)
+    float4 habitat;    // chance per candidate in: x forest, y forest edge, z meadow, w open ground
+    float4 size;       // x, y: scale range, z: how deep the foot sits in the ground (m), w: max distance (m, 0: no limit)
+    float4 extra;      // x: layer (0 canopy, 1 understory), y, z: distances (m) to the simpler meshes
+};
+
 /// `WeatherUniforms` in Shaders/Weather.slang.
 struct WeatherUniforms {
     float4x4 viewProjection;
@@ -122,6 +133,7 @@ static_assert(sizeof(ShadowUniforms) == 3 * 64 + 2 * 16, "ShadowUniforms must ma
 static_assert(sizeof(CloudUniforms) == 64 + 8 * 16, "CloudUniforms must match Clouds.slang");
 static_assert(sizeof(WaterUniforms) == 2 * 64 + 5 * 16, "WaterUniforms must match Water.slang");
 static_assert(sizeof(VegetationUniforms) == 64 + 5 * 16, "VegetationUniforms must match Vegetation.slang");
+static_assert(sizeof(TreeTypeInfo) == 6 * 16, "TreeTypeInfo must match Vegetation.slang");
 static_assert(sizeof(WeatherUniforms) == 64 + 3 * 16, "WeatherUniforms must match Weather.slang");
 static_assert(sizeof(TAAUniforms) == 2 * 64 + 16, "TAAUniforms must match Post.slang");
 static_assert(sizeof(BloomParams) == 2 * 16, "BloomParams must match Post.slang");

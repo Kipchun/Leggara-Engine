@@ -1,0 +1,99 @@
+{
+  "name": "Pine",
+  "seed": 11,
+  "leafColor": [0.24, 0.33, 0.16],
+  "barkColor": [0.5, 0.38, 0.3],
+  "placement": {
+    "layer": 0,
+    "forest": 0.2,
+    "edge": 0.03,
+    "meadow": 0,
+    "open": 0.004,
+    "minScale": 0.8,
+    "maxScale": 1.2,
+    "maxDistance": 0,
+    "lodDistance": 60
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "trunk",
+      "name": "Trunk",
+      "parent": 0,
+      "params": {
+        "height": 13,
+        "radius": 0.25,
+        "taper": 0.12,
+        "flare": 0.3,
+        "lean": 5,
+        "gravity": 0,
+        "segments": 8,
+        "sides": 6,
+        "bark": 2
+      }
+    },
+    {
+      "id": 2,
+      "kind": "noise",
+      "name": "Trunk wobble",
+      "parent": 1,
+      "params": {
+        "amplitude": 0.025,
+        "frequency": 1.2
+      }
+    },
+    {
+      "id": 3,
+      "kind": "branches",
+      "name": "Crown branches",
+      "parent": 1,
+      "params": {
+        "count": 20,
+        "start": 0.55,
+        "end": 0.98,
+        "whorl": 3,
+        "rotation": 60,
+        "angle": 70,
+        "angleVariation": 15,
+        "angleFalloff": -0.5,
+        "length": 0.35,
+        "profile": 1,
+        "radius": 0.4,
+        "taper": 0.2,
+        "gravity": 0.2,
+        "upward": 0.7,
+        "randomness": 0.5,
+        "segments": 4,
+        "sides": 4
+      }
+    },
+    {
+      "id": 4,
+      "kind": "noise",
+      "name": "Branch wobble",
+      "parent": 3,
+      "params": {
+        "amplitude": 0.06,
+        "frequency": 2
+      }
+    },
+    {
+      "id": 5,
+      "kind": "leaves",
+      "name": "Needle tufts",
+      "parent": 3,
+      "params": {
+        "count": 8,
+        "start": 0.3,
+        "end": 1,
+        "size": 1.3,
+        "sizeVariation": 0.25,
+        "style": 1,
+        "angle": 35,
+        "facing": 0.5,
+        "cross": 2,
+        "tipCluster": 0.4
+      }
+    }
+  ]
+}

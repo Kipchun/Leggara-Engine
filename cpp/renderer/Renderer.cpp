@@ -8,6 +8,8 @@
 #include <string>
 
 #include "../assets/TerrainTextures.h"
+#include "../vegetation/TreeGenerator.h"
+#include "stb_image_write.h"
 
 namespace leggara {
 
@@ -109,7 +111,7 @@ Renderer::Renderer(gpu::Device& device, gpu::PixelFormat outputFormat) : device_
 
         terrainPipeline_ = pipeline(*terrainLibrary_, "terrain_vertex", "terrain_fragment", hdr, depthFormat, depthWrite);
         skyPipeline_ = pipeline(*skyLibrary_, "sky_vertex", "sky_fragment", hdr, depthFormat, noDepth);
-        // Final pass: HDR -> exposure -> ACES -> sRGB on screen.
+        // Final pass: HDR -> exposure -> AgX -> sRGB on screen.
         tonemapPipeline_ = pipeline(*postLibrary_, "post_vertex", "tonemap_fragment", outputFormat);
         bloomDownPipeline_ = pipeline(*postLibrary_, "post_vertex", "bloom_downsample", hdr);
         bloomUpPipeline_ = pipeline(*postLibrary_, "post_vertex", "bloom_upsample", hdr, gpu::PixelFormat::Invalid,
@@ -129,27 +131,21 @@ Renderer::Renderer(gpu::Device& device, gpu::PixelFormat outputFormat) : device_
         waterPipeline_ = pipeline(*waterLibrary_, "water_fullscreen_vertex", "water_fragment", hdr);
         vegetationLibrary_ = device.loadLibrary("Vegetation");
         grassMeshes_ = MeshAssets::loadGrass(device);
+        grassPipeline_ = pipeline(*vegetationLibrary_, "grass_vertex", "grass_fragment", hdr, depthFormat, depthWrite);
         if (grassMeshes_) {
-            grassPipeline_ = pipeline(*vegetationLibrary_, "grass_mesh_vertex", "grass_mesh_fragment", hdr, depthFormat, depthWrite);
-        } else {
-            grassPipeline_ = pipeline(*vegetationLibrary_, "grass_vertex", "grass_fragment", hdr, depthFormat, depthWrite);
+            clumpPipeline_ = pipeline(*vegetationLibrary_, "grass_mesh_vertex", "grass_mesh_fragment", hdr, depthFormat, depthWrite);
         }
-        treeMeshes_ = MeshAssets::loadTrees(device);
-        if (treeMeshes_) {
-            treePipeline_ = pipeline(*vegetationLibrary_, "tree_mesh_vertex", "tree_mesh_fragment", hdr, depthFormat, depthWrite);
-        } else {
-            treePipeline_ = pipeline(*vegetationLibrary_, "tree_vertex", "tree_fragment", hdr, depthFormat, depthWrite);
-        }
+        // Mesh trees (generated types or glTF models) and the procedural conifer they fall back
+        // to; both are made, since the tree editor can switch between them at runtime.
+        treeMeshPipeline_ = pipeline(*vegetationLibrary_, "tree_mesh_vertex", "tree_mesh_fragment", hdr, depthFormat, depthWrite);
+        coniferPipeline_ = pipeline(*vegetationLibrary_, "tree_vertex", "tree_fragment", hdr, depthFormat, depthWrite);
         // Depth-only versions for the shadow map (same vertex shaders, the sun's view instead of
         // the camera's). Mesh models need a fragment stage in the shadow pass too, for the leaf
-        // and blade cut-outs.
+        // cut-outs. Grass doesn't cast (see the shadow pass).
         const gpu::PixelFormat none = gpu::PixelFormat::Invalid;
-        treeShadowPipeline_ = treeMeshes_
-            ? pipeline(*vegetationLibrary_, "tree_mesh_vertex", "tree_mesh_shadow_fragment", none, depthFormat, depthWrite)
-            : pipeline(*vegetationLibrary_, "tree_vertex", nullptr, none, depthFormat, depthWrite);
-        grassShadowPipeline_ = grassMeshes_
-            ? pipeline(*vegetationLibrary_, "grass_mesh_vertex", "grass_mesh_shadow_fragment", none, depthFormat, depthWrite)
-            : pipeline(*vegetationLibrary_, "grass_vertex", nullptr, none, depthFormat, depthWrite);
+        treeMeshShadowPipeline_ =
+            pipeline(*vegetationLibrary_, "tree_mesh_vertex", "tree_mesh_shadow_fragment", none, depthFormat, depthWrite);
+        coniferShadowPipeline_ = pipeline(*vegetationLibrary_, "tree_vertex", nullptr, none, depthFormat, depthWrite);
         // Ray-march pass: writes (light, transmittance) into a half-res float target.
         cloudPipeline_ = pipeline(*cloudLibrary_, "fullscreen_vertex", "clouds_fragment", gpu::PixelFormat::RGBA16Float);
         // Composite: scene * transmittance + cloud light.
@@ -170,36 +166,37 @@ Renderer::Renderer(gpu::Device& device, gpu::PixelFormat outputFormat) : device_
         terrainLightingTextures_[1] = generateTerrainLighting(initialLight);
         bakedLightDirection_ = initialLight;
 
-        grassGeneratePipeline_ = device.computePipeline(*vegetationLibrary_,
-                                                        grassMeshes_ ? "grass_mesh_generate" : "grass_generate");
-        // Per type: index count, instance count, first index, base vertex, base instance (an
-        // indexed draw). The procedural tree uses the first four words as a plain draw instead
-        // (vertex count, instance count, first vertex, base instance), so its slots stay zero.
-        std::vector<uint32_t> treeArgsInit = treeMeshes_ ? treeMeshes_->drawArguments()
-                                                         : std::vector<uint32_t>{uint32_t(VegetationConfig::treeVertices), 0, 0, 0, 0};
-        treeTypes_ = int(treeArgsInit.size() / 5);
-        treeCapacity_ = VegetationConfig::maxTrees / treeTypes_;
+        grassGeneratePipeline_ = device.computePipeline(*vegetationLibrary_, "grass_generate");
+        if (grassMeshes_) clumpGeneratePipeline_ = device.computePipeline(*vegetationLibrary_, "grass_mesh_generate");
         if (grassMeshes_) {
             std::vector<uint32_t> clumpArgs = grassMeshes_->drawArguments();
-            grassBlades_.push_back(device.buffer(grassMeshes_->parts.size() * VegetationConfig::grassClumpCapacity * 32,
-                                                 gpu::Memory::Private));
-            grassArgs_.push_back(device.buffer(clumpArgs.size() * 4, gpu::Memory::Shared, clumpArgs.data()));
-        } else {
-            for (size_t i = 0; i < VegetationConfig::grassLayers.size(); i++) {
-                uint32_t grassArgsInit[4] = {uint32_t(VegetationConfig::bladeVertices), 0, 0, 0};
-                grassBlades_.push_back(device.buffer(size_t(VegetationConfig::maxBlades) * 32, gpu::Memory::Private));
-                grassArgs_.push_back(device.buffer(16, gpu::Memory::Shared, grassArgsInit));
-            }
+            clumps_ = device.buffer(grassMeshes_->parts.size() * VegetationConfig::grassClumpCapacity * 32, gpu::Memory::Private);
+            clumpArgs_ = device.buffer(clumpArgs.size() * 4, gpu::Memory::Shared, clumpArgs.data());
+        }
+        for (const auto& layer : VegetationConfig::grassLayers) {
+            // A triangle strip: two vertices per curve point, then the tip.
+            uint32_t grassArgsInit[4] = {uint32_t(2 * layer.segments + 1), 0, 0, 0};
+            grassBlades_.push_back(device.buffer(size_t(VegetationConfig::maxBlades) * 32, gpu::Memory::Private));
+            grassArgs_.push_back(device.buffer(16, gpu::Memory::Shared, grassArgsInit));
         }
         trees_ = device.buffer(size_t(VegetationConfig::maxTrees) * 32, gpu::Memory::Private);
-        treeArgs_ = device.buffer(treeArgsInit.size() * 4, gpu::Memory::Shared, treeArgsInit.data());
-        std::vector<uint32_t> viewArgs;
-        for (int v = 0; v < treeViews; v++) viewArgs.insert(viewArgs.end(), treeArgsInit.begin(), treeArgsInit.end());
-        culledTrees_ = device.buffer(size_t(treeViews) * VegetationConfig::maxTrees * 32, gpu::Memory::Private);
-        culledTreeArgs_ = device.buffer(viewArgs.size() * 4, gpu::Memory::Private);
-        treeArgsZero_ = device.buffer(viewArgs.size() * 4, gpu::Memory::Shared, viewArgs.data());
         treeCullPipeline_ = device.computePipeline(*vegetationLibrary_, "trees_cull");
-        placeTrees(*device.computePipeline(*vegetationLibrary_, "trees_generate"), treeTypes_);
+        treeGeneratePipeline_ = device.computePipeline(*vegetationLibrary_, "trees_generate");
+        treePlantPipeline_ = device.computePipeline(*vegetationLibrary_, "trees_plant");
+
+        // Trees: the generated types in resources/trees, else the glTF models, else the procedural
+        // conifer. LEGGARA_TREES=gltf (or =procedural) picks the older ones, for comparisons.
+        const char* treesEnv = std::getenv("LEGGARA_TREES");
+        std::string treeMode = treesEnv ? treesEnv : "generated";
+        if (treeMode == "generated") {
+            std::vector<TreeGraph> types = loadTreeTypes();
+            if (types.empty()) std::printf("No tree types in resources/trees, using the glTF trees\n");
+            else setTreeTypes(std::move(types));
+        }
+        if (treeGraphs_.empty()) {
+            if (treeMode != "procedural") gltfTrees_ = MeshAssets::loadTrees(device);
+            rebuildTrees();
+        }
 
         materialLibrary_ = device.loadLibrary("Materials");
         generateMaterials(*device.computePipeline(*materialLibrary_, "generate_material"));
@@ -310,37 +307,203 @@ void Renderer::generateShoreDistance(gpu::Library& water) {
     });
 }
 
-/// Scatters the trees once (they don't move): one candidate per 4.5 m cell, kept where forests grow.
-void Renderer::placeTrees(gpu::ComputePipeline& pipeline, int types) {
+/// Scatters the trees (they don't move, so only at startup and when the types change): one
+/// candidate per 4.5 m cell for the canopy and per 3 m for the understory, each taking a type
+/// whose habitat fits the ground there (trees_generate). Then the hand-planted specimens.
+void Renderer::placeTrees() {
     VegetationUniforms u{float4x4::identity(), {}, {0, 1, 0, TerrainConfig::waterLevel}, {},
                          {TerrainConfig::sizeMeters / 2, TerrainConfig::metersPerCell, 0, 0}, {}};
-    uint32_t maxTrees = uint32_t(VegetationConfig::maxTrees / types);   // per type
-    uint32_t typeCount = uint32_t(types);
-    uint32_t n = uint32_t(TerrainConfig::sizeMeters / 4.5f);
+    uint32_t maxTrees = uint32_t(treeCapacity_);   // per type
+    uint32_t typeCount = uint32_t(treeTypes_);
+    uint32_t n = uint32_t(TerrainConfig::sizeMeters / 3.0f);   // the finer (understory) grid
+    std::vector<float4> specimens = specimens_;
+    for (float4& sp : specimens) sp.z = std::min(sp.z, float(treeTypes_ - 1));
+    uint32_t specimenCount = uint32_t(specimens.size());
+    if (specimens.empty()) specimens.push_back({});
+    auto specimenBuffer = device_.buffer(specimens.size() * sizeof(float4), gpu::Memory::Shared, specimens.data());
     runOnce(device_, [&](gpu::CommandBuffer& cmd) {
+        auto blit = cmd.copyEncoder();
+        blit->fill(*treeArgs_, 0, treeArgs_->size(), 0);
+        blit->end();
         auto enc = cmd.computeEncoder();
-        enc->setPipeline(pipeline);
+        enc->setPipeline(*treeGeneratePipeline_);
         enc->setBytes(0, u);
         enc->setBuffer(1, trees_.get());
         enc->setBuffer(2, treeArgs_.get());
         enc->setBytes(3, maxTrees);
         enc->setBytes(4, typeCount);
+        enc->setBuffer(6, treeTypeBuffer_.get());
         enc->setTexture(0, heightMap_.get());
         enc->setTexture(1, cloudNoise_.get());
-        enc->dispatchThreads(n, n, 1, 16, 16, 1);
+        enc->dispatchThreads(n, n, 2, 16, 16, 1);   // z: canopy, understory
+        if (specimenCount > 0) {
+            enc->setPipeline(*treePlantPipeline_);
+            enc->setBytes(0, u);
+            enc->setBuffer(1, trees_.get());
+            enc->setBuffer(2, treeArgs_.get());
+            enc->setBytes(3, maxTrees);
+            enc->setBytes(4, typeCount);
+            enc->setBytes(5, specimenCount);
+            enc->setBuffer(6, treeTypeBuffer_.get());
+            enc->setBuffer(7, specimenBuffer.get());
+            enc->setTexture(0, heightMap_.get());
+            enc->dispatchThreads(specimenCount, 1, 1, 64, 1, 1);
+        }
         enc->end();
     });
     // Clamp in case more trees qualified than the buffer holds.
     auto* args = static_cast<uint32_t*>(treeArgs_->contents());
     uint32_t total = 0;
     std::string parts;
-    for (int t = 0; t < types; t++) {
+    treePlaced_.assign(size_t(treeTypes_), 0);
+    for (int t = 0; t < treeTypes_; t++) {
         uint32_t& count = args[t * 5 + 1];
         count = std::min(count, maxTrees);
+        treePlaced_[size_t(t)] = count;
         total += count;
         parts += (t ? " + " : "") + std::to_string(count);
     }
-    std::printf("Trees placed: %u%s\n", total, types > 1 ? (" (" + parts + ")").c_str() : "");
+    std::printf("Trees placed: %u%s\n", total, treeTypes_ > 1 ? (" (" + parts + ")").c_str() : "");
+}
+
+void Renderer::setTreeTypes(std::vector<TreeGraph> types, int changed) {
+    if (types.empty()) return;   // keep the current ones (there must be at least one type)
+    if (!treeAtlas_) {
+        std::vector<uint8_t> atlas = TreeAtlas::generate();
+        // LEGGARA_TREE_ATLAS=file.png saves the generated leaf and bark atlas (to check it).
+        if (const char* dump = std::getenv("LEGGARA_TREE_ATLAS"))
+            stbi_write_png(dump, TreeAtlas::width, TreeAtlas::height, 4, atlas.data(), TreeAtlas::width * 4);
+        treeAtlas_ = MeshAssets::uploadTexture(device_, atlas.data(), TreeAtlas::width, TreeAtlas::height, "tree atlas");
+    }
+    // Only the changed type is rebuilt while editing; the others keep their meshes.
+    bool sameTypes = changed >= 0 && types.size() == treeMeshCache_.size();
+    std::vector<std::array<TreeMeshData, treeLodLevels>> cache(types.size());
+    for (size_t t = 0; t < types.size(); t++) {
+        if (sameTypes && int(t) != changed) {
+            cache[t] = std::move(treeMeshCache_[t]);
+            continue;
+        }
+        for (int lod = 0; lod < treeLodLevels; lod++) cache[t][size_t(lod)] = generateTreeMesh(types[t], lod);
+    }
+    treeMeshCache_ = std::move(cache);
+    treeGraphs_ = std::move(types);
+    std::string list;
+    for (size_t t = 0; t < treeGraphs_.size(); t++) {
+        char line[160];
+        std::snprintf(line, sizeof line, "%s%s %zu/%zu/%zu", t ? ", " : "", treeGraphs_[t].name.c_str(),
+                      treeMeshCache_[t][0].triangles(), treeMeshCache_[t][1].triangles(), treeMeshCache_[t][2].triangles());
+        list += line;
+    }
+    if (changed < 0) std::printf("Tree types generated (triangles per level of detail): %s\n", list.c_str());
+    rebuildTrees();
+}
+
+void Renderer::setSpecimens(std::vector<float4> specimens) {
+    specimens_ = std::move(specimens);
+    if (treeArgs_) placeTrees();
+}
+
+void Renderer::plantLineup() {
+    // One of each type in a row across the view, through the camera's target; bigger types get
+    // more room. The camera looks along its forward vector, so the row runs along its right.
+    float3 forward = normalize(camera.target - camera.position());
+    float3 right = normalize(cross(forward, {0, 1, 0}));
+    std::vector<float> widths;
+    float total = 0;
+    for (int t = 0; t < treeTypes_; t++) {
+        float w = std::max(2.0f, treeInfos_[size_t(t)].shape.w * 1.1f);
+        widths.push_back(w);
+        total += w;
+    }
+    std::vector<float4> row;
+    float x = -total / 2;
+    for (int t = 0; t < treeTypes_; t++) {
+        float3 p = camera.target + right * (x + widths[size_t(t)] / 2);
+        row.push_back({p.x, p.z, float(t), 1.0f});
+        x += widths[size_t(t)];
+    }
+    setSpecimens(row);
+}
+
+std::vector<Renderer::TreeTypeStats> Renderer::treeTypeStats() const {
+    std::vector<TreeTypeStats> out;
+    for (size_t t = 0; t < treeMeshCache_.size(); t++) {
+        TreeTypeStats s;
+        for (int l = 0; l < treeLodLevels; l++) s.triangles[l] = treeMeshCache_[t][size_t(l)].triangles();
+        s.placed = t < treePlaced_.size() ? treePlaced_[t] : 0;
+        s.height = treeMeshCache_[t][0].height;
+        out.push_back(s);
+    }
+    return out;
+}
+
+/// Makes the GPU side of the current tree types: one mesh part per type and level of detail,
+/// the per-type info buffer, the draw argument and cull buffers sized for them, and places them.
+void Renderer::rebuildTrees() {
+    std::vector<uint32_t> drawArgs;
+    treeInfos_.clear();
+    if (!treeGraphs_.empty()) {
+        std::vector<const std::vector<float>*> vertices;
+        std::vector<const std::vector<uint32_t>*> indices;
+        for (const auto& lods : treeMeshCache_)
+            for (const TreeMeshData& m : lods) {
+                vertices.push_back(&m.vertices);
+                indices.push_back(&m.indices);
+            }
+        treeMeshes_ = MeshAssets::makeMeshSet(device_, vertices, indices);
+        treeTexture_ = treeAtlas_.get();
+        treeLods_ = treeLodLevels;
+        for (size_t t = 0; t < treeGraphs_.size(); t++) {
+            const TreeGraph& g = treeGraphs_[t];
+            const TreeMeshData& near = treeMeshCache_[t][0];
+            const TreePlacement& pl = g.placement;
+            float bound = 0;
+            for (const TreeMeshData& m : treeMeshCache_[t]) bound = std::max(bound, m.boundRadius);
+            // Feet sink a little into the ground (slopes), less for small bushes.
+            float sink = clampf(near.height * 0.02f, 0.05f, 0.2f);
+            float lod = pl.lodDistance > 0 ? pl.lodDistance : 1e9f;
+            treeInfos_.push_back({{near.height, near.crownCenter, near.crownRadius, bound},
+                                  float4(g.leafColor, 1),
+                                  float4(g.barkColor, 1),
+                                  {pl.forest, pl.edge, pl.meadow, pl.open},
+                                  {pl.minScale, pl.maxScale, sink, pl.maxDistance},
+                                  {float(pl.layer), lod, lod * 3, 0}});
+        }
+    } else if (gltfTrees_) {
+        // The glTF models: about 9 m tall with a ~2.8 m crown radius, scattered as before.
+        treeMeshes_.reset();
+        treeTexture_ = gltfTrees_->textures[0].get();
+        treeLods_ = 1;
+        float share = 1.0f / float(gltfTrees_->parts.size());
+        for (size_t t = 0; t < gltfTrees_->parts.size(); t++)
+            treeInfos_.push_back({{9, 5.4f, 4, 5.8f}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0.85f * share, 0, 0, 0.012f * share},
+                                  {0.85f, 1.35f, 0.15f, 0}, {0, 1e9f, 0, 0}});
+    } else {
+        // The procedural conifer: ~13.5 m tall, ~3 m radius.
+        treeMeshes_.reset();
+        treeTexture_ = nullptr;
+        treeLods_ = 1;
+        treeInfos_.push_back({{13.5f, 8, 4, 7.6f}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0.85f, 0, 0, 0.012f},
+                              {0.7f, 1.35f, 0.3f, 0}, {0, 1e9f, 0, 0}});
+    }
+    // Per mesh part: index count, instance count, first index, base vertex, base instance (an
+    // indexed draw). The procedural tree uses the first four words as a plain draw instead
+    // (vertex count, instance count, first vertex, base instance), so its slots stay zero.
+    const MeshSet* meshes = treeMeshes_ ? &*treeMeshes_ : (gltfTrees_ ? &*gltfTrees_ : nullptr);
+    drawArgs = meshes ? meshes->drawArguments()
+                      : std::vector<uint32_t>{uint32_t(VegetationConfig::treeVertices), 0, 0, 0, 0};
+    treeTypes_ = int(treeInfos_.size());
+    treeCapacity_ = VegetationConfig::maxTrees / treeTypes_;
+    int parts = treeTypes_ * treeLods_;
+    treeTypeBuffer_ = device_.buffer(treeInfos_.size() * sizeof(TreeTypeInfo), gpu::Memory::Shared, treeInfos_.data());
+    std::vector<uint32_t> zero(size_t(treeTypes_) * 5, 0);
+    treeArgs_ = device_.buffer(zero.size() * 4, gpu::Memory::Shared, zero.data());
+    std::vector<uint32_t> viewArgs;
+    for (int v = 0; v < treeViews; v++) viewArgs.insert(viewArgs.end(), drawArgs.begin(), drawArgs.end());
+    culledTrees_ = device_.buffer(size_t(treeViews) * size_t(parts) * size_t(treeCapacity_) * 32, gpu::Memory::Private);
+    culledTreeArgs_ = device_.buffer(viewArgs.size() * 4, gpu::Memory::Private);
+    treeArgsZero_ = device_.buffer(viewArgs.size() * 4, gpu::Memory::Shared, viewArgs.data());
+    placeTrees();
 }
 
 /// Builds the six terrain materials (1024², with mipmaps for distant ground): procedural first,
@@ -641,30 +804,44 @@ void Renderer::updateExposure(float dt) {
 /// Draws the trees inside `view` (0: camera, 1-3: shadow cascades): an indexed instanced draw per
 /// model, or the procedural conifer. The pipeline and uniforms (buffer 0) are already set.
 void Renderer::drawTrees(gpu::RenderEncoder& enc, int view) {
-    int types = treeMeshes_ ? int(treeMeshes_->parts.size()) : 1;
-    int firstSlot = view * types;   // this view's first (type) block in culledTrees / culledTreeArgs
-    if (!treeMeshes_) {
+    const MeshSet* meshes = treeMeshes_ ? &*treeMeshes_ : (gltfTrees_ ? &*gltfTrees_ : nullptr);
+    int parts = treeTypes_ * treeLods_;
+    int firstSlot = view * parts;   // this view's first (part) block in culledTrees / culledTreeArgs
+    if (!meshes) {
         enc.setBuffer(gpu::Stage::Vertex, 1, culledTrees_.get(), size_t(firstSlot) * treeCapacity_ * 32);
         enc.drawIndirect(*culledTreeArgs_, size_t(firstSlot) * 20);
         return;
     }
-    enc.setBuffer(gpu::Stage::Vertex, 2, treeMeshes_->vertices.get());
-    enc.setTexture(gpu::Stage::Fragment, view == 0 ? 5 : 0, treeMeshes_->textures[0].get());
-    for (int t = 0; t < types; t++) {
-        enc.setBuffer(gpu::Stage::Vertex, 1, culledTrees_.get(), size_t(firstSlot + t) * treeCapacity_ * 32);
-        enc.drawIndexedIndirect(*treeMeshes_->indices, *culledTreeArgs_, size_t(firstSlot + t) * 20);
+    enc.setBuffer(gpu::Stage::Vertex, 2, meshes->vertices.get());
+    enc.setBuffer(gpu::Stage::Vertex, 6, treeTypeBuffer_.get());
+    if (view == 0) enc.setBuffer(gpu::Stage::Fragment, 6, treeTypeBuffer_.get());
+    enc.setTexture(gpu::Stage::Fragment, view == 0 ? 5 : 0, treeTexture_);
+    for (int p = 0; p < parts; p++) {
+        enc.setBuffer(gpu::Stage::Vertex, 1, culledTrees_.get(), size_t(firstSlot + p) * treeCapacity_ * 32);
+        enc.drawIndexedIndirect(*meshes->indices, *culledTreeArgs_, size_t(firstSlot + p) * 20);
     }
 }
 
-/// Draws the grass clumps placed this frame: an indexed instanced draw per clump type.
+/// Draws the first `layers` Bézier grass layers placed this frame (each with its curve detail).
+/// The pipeline and uniforms are already set.
+void Renderer::drawGrassBlades(gpu::RenderEncoder& enc, size_t layers) {
+    for (size_t li = 0; li < layers && li < grassBlades_.size(); li++) {
+        enc.setBuffer(gpu::Stage::Vertex, 1, grassBlades_[li].get());
+        uint32_t segments = uint32_t(VegetationConfig::grassLayers[li].segments);
+        enc.setBytes(gpu::Stage::Vertex, 3, segments);
+        enc.drawIndirect(*grassArgs_[li], 0, gpu::Primitive::TriangleStrip);
+    }
+}
+
+/// Draws the flower and reed clumps placed this frame: an indexed instanced draw per clump type.
 /// The pipeline and uniforms are already set; `textureSlot` is where the fragment stage reads the cards.
 void Renderer::drawGrassClumps(gpu::RenderEncoder& enc, uint32_t textureSlot) {
     if (!grassMeshes_) return;
     enc.setBuffer(gpu::Stage::Vertex, 2, grassMeshes_->vertices.get());
     for (size_t t = 0; t < grassMeshes_->parts.size(); t++) {
         enc.setTexture(gpu::Stage::Fragment, textureSlot, grassMeshes_->textures[size_t(grassMeshes_->parts[t].texture)].get());
-        enc.setBuffer(gpu::Stage::Vertex, 1, grassBlades_[0].get(), t * VegetationConfig::grassClumpCapacity * 32);
-        enc.drawIndexedIndirect(*grassMeshes_->indices, *grassArgs_[0], t * 20);
+        enc.setBuffer(gpu::Stage::Vertex, 1, clumps_.get(), t * VegetationConfig::grassClumpCapacity * 32);
+        enc.drawIndexedIndirect(*grassMeshes_->indices, *clumpArgs_, t * 20);
     }
 }
 
@@ -760,10 +937,9 @@ void Renderer::encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& outp
     {
         auto blit = commandBuffer.copyEncoder();
         if (grassMeshes_) {
-            for (size_t t = 0; t < grassMeshes_->parts.size(); t++) blit->fill(*grassArgs_[0], t * 20 + 4, 4, 0);
-        } else {
-            for (auto& args : grassArgs_) blit->fill(*args, 4, 4, 0);
+            for (size_t t = 0; t < grassMeshes_->parts.size(); t++) blit->fill(*clumpArgs_, t * 20 + 4, 4, 0);
         }
+        for (auto& args : grassArgs_) blit->fill(*args, 4, 4, 0);
         blit->end();
     }
 
@@ -788,26 +964,29 @@ void Renderer::encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& outp
             enc->setBytes(4, maxBlades);
             enc->setTexture(0, heightMap_.get());
             enc->setTexture(1, cloudNoise_.get());
+            const auto& layers = VegetationConfig::grassLayers;
+            for (size_t li = 0; li < layers.size(); li++) {
+                enc->setBuffer(2, grassBlades_[li].get());
+                enc->setBuffer(3, grassArgs_[li].get());
+                // Candidates out to the cross-fade band past the outer radius (20%, see grass_generate).
+                bool last = li + 1 == layers.size();
+                float reach = layers[li].outer * (last ? 1.0f : 1.2f);
+                uint32_t cells = uint32_t(std::ceil(2 * reach / layers[li].cell));
+                float4 params{layers[li].cell, float(cells), layers[li].inner, last ? -layers[li].outer : layers[li].outer};
+                enc->setBytes(1, params);
+                enc->dispatchThreads(cells, cells, 1, 16, 16, 1);
+            }
             if (grassMeshes_) {
+                enc->setPipeline(*clumpGeneratePipeline_);
                 uint32_t capacity = uint32_t(VegetationConfig::grassClumpCapacity);
                 enc->setBytes(4, capacity);
-                enc->setBuffer(2, grassBlades_[0].get());
-                enc->setBuffer(3, grassArgs_[0].get());
+                enc->setBuffer(2, clumps_.get());
+                enc->setBuffer(3, clumpArgs_.get());
                 float cellSize = VegetationConfig::grassClumpCell, radius = VegetationConfig::grassClumpRadius;
                 uint32_t cells = uint32_t(std::ceil(2 * radius / cellSize));
                 float4 params{cellSize, float(cells), 0, radius};
                 enc->setBytes(1, params);
                 enc->dispatchThreads(cells, cells, 1, 16, 16, 1);
-            } else {
-                for (size_t li = 0; li < VegetationConfig::grassLayers.size(); li++) {
-                    const auto& layer = VegetationConfig::grassLayers[li];
-                    enc->setBuffer(2, grassBlades_[li].get());
-                    enc->setBuffer(3, grassArgs_[li].get());
-                    uint32_t cells = uint32_t(std::ceil(2 * layer.outer / layer.cell));
-                    float4 params{layer.cell, float(cells), layer.inner, layer.outer};
-                    enc->setBytes(1, params);
-                    enc->dispatchThreads(cells, cells, 1, 16, 16, 1);
-                }
             }
         }
         enc->end();
@@ -835,15 +1014,18 @@ void Renderer::encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& outp
         blit->copy(*treeArgsZero_, 0, *culledTreeArgs_, 0, treeArgsZero_->size());
         blit->end();
         auto enc = commandBuffer.computeEncoder();
-        float4x4 cullViews[treeViews] = {viewProjection, matrices[0], matrices[1], matrices[2]};
-        uint4 cullInfo{uint32_t(treeCapacity_), uint32_t(treeTypes_), uint32_t(treeViews), treeMeshes_ ? 1u : 0u};
+        // CullViews in Vegetation.slang: the four view matrices, then the camera position.
+        struct { float4x4 m[treeViews]; float4 camera; } cullViews{{viewProjection, matrices[0], matrices[1], matrices[2]},
+                                                                  float4(cameraPosition, 0)};
+        uint4 cullInfo{uint32_t(treeCapacity_), uint32_t(treeTypes_), uint32_t(treeViews), uint32_t(treeLods_)};
         enc->setPipeline(*treeCullPipeline_);
         enc->setBuffer(0, trees_.get());
         enc->setBuffer(1, culledTrees_.get());
         enc->setBuffer(2, culledTreeArgs_.get());
-        enc->setBytes(3, cullViews, sizeof cullViews);
+        enc->setBytes(3, &cullViews, sizeof cullViews);
         enc->setBytes(4, cullInfo);
         enc->setBuffer(5, treeArgs_.get());
+        enc->setBuffer(6, treeTypeBuffer_.get());
         enc->dispatchThreads(uint32_t(treeCapacity_), uint32_t(treeTypes_), 1, 64, 1, 1);
         enc->end();
     }
@@ -858,21 +1040,12 @@ void Renderer::encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& outp
         VegetationUniforms sunView = vegetation;
         sunView.viewProjection = matrices[size_t(i)];
         enc->setDepthBias(1, 2, 0.01f);   // keeps surfaces from shadowing themselves
-        enc->setPipeline(*treeShadowPipeline_);
+        enc->setPipeline(usesTreeMeshes() ? *treeMeshShadowPipeline_ : *coniferShadowPipeline_);
         enc->setBytes(gpu::Stage::Vertex, 0, sunView);
         drawTrees(*enc, i + 1);
-        if (i == 0 && !underwater) {
-            // Only the near grass layer: blade shadows can't be seen further away.
-            enc->setPipeline(*grassShadowPipeline_);
-            enc->setTexture(gpu::Stage::Vertex, 0, cloudNoise_.get());
-            if (grassMeshes_) {
-                drawGrassClumps(*enc, 0);
-            } else {
-                enc->setBuffer(gpu::Stage::Vertex, 1, grassBlades_[0].get());
-                enc->setBytes(gpu::Stage::Vertex, 2, maxBlades);
-                enc->drawIndirect(*grassArgs_[0], 0, gpu::Primitive::TriangleStrip);
-            }
-        }
+        // Grass and flowers don't cast into the shadow map: blade-on-blade shadows from it came
+        // out as sharp, noisy dark streaks. They still receive the trees' shadows, and the
+        // shading inside the grass is approximated instead (grassSelfShadow in Vegetation.slang).
         enc->end();
     }
 
@@ -919,7 +1092,7 @@ void Renderer::encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& outp
         enc->drawIndexed(*terrainIndices_, terrainIndexCount_);
 
         // Trees, then grass (one indirect draw each: the GPU decided how many instances).
-        enc->setPipeline(*treePipeline_);
+        enc->setPipeline(usesTreeMeshes() ? *treeMeshPipeline_ : *coniferPipeline_);
         enc->setBytes(gpu::Stage::Vertex, 0, vegetation);
         enc->setBytes(gpu::Stage::Fragment, 0, vegetation);
         enc->setTexture(gpu::Stage::Fragment, 0, cloudShadowMap_.get());
@@ -933,10 +1106,10 @@ void Renderer::encodeFrame(gpu::CommandBuffer& commandBuffer, gpu::Texture& outp
             enc->setPipeline(*grassPipeline_);
             enc->setBytes(gpu::Stage::Vertex, 2, maxBlades);
             enc->setTexture(gpu::Stage::Vertex, 0, cloudNoise_.get());
-            if (grassMeshes_) drawGrassClumps(*enc, 5);
-            for (size_t li = 0; li < grassBlades_.size() && !grassMeshes_; li++) {
-                enc->setBuffer(gpu::Stage::Vertex, 1, grassBlades_[li].get());
-                enc->drawIndirect(*grassArgs_[li], 0, gpu::Primitive::TriangleStrip);
+            drawGrassBlades(*enc, grassBlades_.size());
+            if (grassMeshes_) {
+                enc->setPipeline(*clumpPipeline_);
+                drawGrassClumps(*enc, 5);
             }
         }
 
