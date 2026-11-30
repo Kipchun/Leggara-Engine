@@ -344,7 +344,7 @@ float4 clouds_fragment(FullscreenOut i) : SV_Target {
         if (tExit > tEnter) {
             clouds = marchClouds(cam, dir, tEnter, tExit, jitter, u, noise, skyUp, skyHorizon);
             // Distant clouds fade into the sky, like the terrain does.
-            float haze = 1.0f - exp(-tEnter * hazeDensity);
+            float haze = hazeAmount(cam, cam + dir * tEnter, hazeDensity);
             clouds.light = lerp(clouds.light, sky * (1.0f - clouds.transmittance), haze);
         }
     }
