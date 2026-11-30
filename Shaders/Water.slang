@@ -584,6 +584,6 @@ float4 water_fragment(FullscreenOut i) : SV_Target {
 
     // Distance haze, matching the terrain.
     float3 fogColor = sampleSky(normalize(float3(dir.x, max(dir.y, 0.03f), dir.z)), L, skyView);
-    color = lerp(color, fogColor, 1.0f - exp(-t * u.sunColor.w));
+    color = lerp(color, fogColor, hazeAmount(cam, cam + dir * t, u.sunColor.w));
     return float4(color, 1.0f);
 }

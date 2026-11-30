@@ -41,5 +41,14 @@ std::optional<MeshSet> loadTrees(gpu::Device& device);
 /// The texture is an atlas of 2 × 4 cells, one per clump.
 std::optional<MeshSet> loadGrass(gpu::Device& device);
 
+/// An RGBA8 texture (sRGB values) with mipmaps, from tightly packed pixels.
+std::unique_ptr<gpu::Texture> uploadTexture(gpu::Device& device, const uint8_t* rgba, uint32_t width, uint32_t height,
+                                            const char* label);
+
+/// One part per mesh (8 floats per vertex, as MeshVertex), merged into one vertex and index
+/// buffer; the textures are left to the caller. Used for the generated trees (vegetation/).
+MeshSet makeMeshSet(gpu::Device& device, const std::vector<const std::vector<float>*>& vertices,
+                    const std::vector<const std::vector<uint32_t>*>& indices);
+
 }  // namespace MeshAssets
 }  // namespace leggara

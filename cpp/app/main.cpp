@@ -17,6 +17,7 @@
 #include "../gpu/GpuImGui.h"
 #include "../renderer/Renderer.h"
 #include "Snapshot.h"
+#include "TreeEditor.h"
 #include "WeatherAudio.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
@@ -62,7 +63,7 @@ void handleCameraInput(const SDL_Event& e, OrbitCamera& camera) {
 }
 
 /// The overlay panel: weather, time of day and moon phase, as in main.swift.
-void drawPanel(Renderer& renderer, WeatherAudio& audio, double gpuMs) {
+void drawPanel(Renderer& renderer, WeatherAudio& audio, TreeEditor& treeEditor, double gpuMs) {
     // (The render scale is shown with the GPU time below: dynamic resolution moves it.)
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.75f);
@@ -90,9 +91,21 @@ void drawPanel(Renderer& renderer, WeatherAudio& audio, double gpuMs) {
                        TimeOfDay::describePhase(renderer.timeOfDay.moonPhase));
 
     ImGui::Checkbox("Bloom & grading", &renderer.postEffects);
+    ImGui::SameLine();
+    ImGui::Checkbox("Tree editor", &treeEditor.open);
     ImGui::TextDisabled("Drag: orbit · Right/Shift-drag: pan\nScroll/pinch: zoom · Double-click: reset");
     ImGui::TextDisabled("GPU %.2f ms · scale %.0f%%", gpuMs, renderer.renderScale() * 100);
     ImGui::End();
+    treeEditor.draw(renderer);
+}
+
+/// Waits until the GPU has finished every frame sent so far (command buffers on one queue
+/// complete in order, so an empty one finishing means the frames before it have too).
+void waitForGpu(gpu::Device& device) {
+    gpu::FrameScope scope;
+    auto cmd = device.commandBuffer();
+    cmd->commit();
+    cmd->waitUntilCompleted();
 }
 
 /// Which GPU backend to use. On macOS: Metal, unless `--vulkan` is given or LEGGARA_GPU=vulkan.
@@ -209,6 +222,7 @@ int runWindow(const std::vector<std::string>& args) {
 #endif
         gpu::imgui::init(*device, *surface);
 
+        TreeEditor treeEditor;
         std::atomic<double> gpuMs{0};
         bool running = true;
         while (running) {
@@ -231,6 +245,12 @@ int runWindow(const std::vector<std::string>& args) {
             auto drawable = surface->nextDrawable();
             if (!drawable) continue;
 
+            // Tree editor changes replace buffers the frames in flight still read: wait for them.
+            if (treeEditor.hasPendingChanges(renderer.now())) {
+                waitForGpu(*device);
+                treeEditor.apply(renderer, renderer.now());
+            }
+
             auto cmd = device->commandBuffer();
             renderer.adjustRenderScale();   // dynamic resolution
             renderer.encodeFrame(*cmd, drawable->texture());
@@ -243,7 +263,7 @@ int runWindow(const std::vector<std::string>& args) {
             gpu::imgui::newFrame(uiPass);
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
-            drawPanel(renderer, audio, gpuMs.load());
+            drawPanel(renderer, audio, treeEditor, gpuMs.load());
             ImGui::Render();
             {
                 auto enc = cmd->renderEncoder(uiPass);
@@ -259,12 +279,7 @@ int runWindow(const std::vector<std::string>& args) {
             cmd->commit();
         }
         // Let the last frames finish before their resources go away.
-        {
-            gpu::FrameScope scope;
-            auto cmd = device->commandBuffer();
-            cmd->commit();
-            cmd->waitUntilCompleted();
-        }
+        waitForGpu(*device);
         gpu::imgui::shutdown();
         ImGui_ImplSDL3_Shutdown();
         ImGui::DestroyContext();

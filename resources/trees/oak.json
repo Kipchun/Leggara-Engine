@@ -1,0 +1,124 @@
+{
+  "name": "Oak",
+  "seed": 7,
+  "leafColor": [0.3, 0.4, 0.15],
+  "barkColor": [0.42, 0.37, 0.31],
+  "placement": {
+    "layer": 0,
+    "forest": 0.25,
+    "edge": 0.06,
+    "meadow": 0,
+    "open": 0.006,
+    "minScale": 0.8,
+    "maxScale": 1.25,
+    "maxDistance": 0,
+    "lodDistance": 60
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "trunk",
+      "name": "Trunk",
+      "parent": 0,
+      "params": {
+        "height": 6.5,
+        "radius": 0.32,
+        "taper": 0.35,
+        "flare": 0.6,
+        "lean": 4,
+        "gravity": 0,
+        "segments": 10,
+        "sides": 8,
+        "bark": 0
+      }
+    },
+    {
+      "id": 2,
+      "kind": "noise",
+      "name": "Trunk wobble",
+      "parent": 1,
+      "params": {
+        "amplitude": 0.03,
+        "frequency": 1.5
+      }
+    },
+    {
+      "id": 3,
+      "kind": "branches",
+      "name": "Limbs",
+      "parent": 1,
+      "params": {
+        "count": 10,
+        "start": 0.4,
+        "end": 1,
+        "whorl": 1,
+        "rotation": 137.5,
+        "angle": 55,
+        "angleVariation": 12,
+        "angleFalloff": -0.3,
+        "length": 0.8,
+        "profile": 2,
+        "radius": 0.6,
+        "taper": 0.25,
+        "gravity": 0.15,
+        "upward": 0.4,
+        "randomness": 0.4,
+        "segments": 6,
+        "sides": 6
+      }
+    },
+    {
+      "id": 4,
+      "kind": "noise",
+      "name": "Limb wobble",
+      "parent": 3,
+      "params": {
+        "amplitude": 0.05,
+        "frequency": 2
+      }
+    },
+    {
+      "id": 5,
+      "kind": "branches",
+      "name": "Twigs",
+      "parent": 3,
+      "params": {
+        "count": 8,
+        "start": 0.25,
+        "end": 1,
+        "whorl": 1,
+        "rotation": 137.5,
+        "angle": 45,
+        "angleVariation": 15,
+        "angleFalloff": 0,
+        "length": 0.45,
+        "profile": 1,
+        "radius": 0.5,
+        "taper": 0.2,
+        "gravity": 0.3,
+        "upward": 0.2,
+        "randomness": 0.5,
+        "segments": 2,
+        "sides": 3
+      }
+    },
+    {
+      "id": 6,
+      "kind": "leaves",
+      "name": "Leaves",
+      "parent": 5,
+      "params": {
+        "count": 7,
+        "start": 0.2,
+        "end": 1,
+        "size": 1.15,
+        "sizeVariation": 0.3,
+        "style": 0,
+        "angle": 45,
+        "facing": 0.45,
+        "cross": 1,
+        "tipCluster": 0.3
+      }
+    }
+  ]
+}

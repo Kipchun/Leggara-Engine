@@ -49,7 +49,8 @@ public:
     /// How strongly the low haze scatters sunlight into light shafts (per meter).
     float shaftHaze() const { return curve({{0, 0.00006f}, {0.25f, 0.00008f}, {0.5f, 0.00012f}, {1, 0.00012f}}); }
     float windStrength() const { return curve({{0, 0.4f}, {0.5f, 0.8f}, {1, 1.6f}}); }
-    float hazeDensity() const { return curve({{0, 0.0002f}, {0.25f, 0.0002f}, {0.5f, 0.0006f}, {1, 0.001f}}); }
+    /// Haze density at height 0 (per meter); it thins out higher up (hazeAmount in _Common.slang).
+    float hazeDensity() const { return curve({{0, 0.0007f}, {0.25f, 0.0009f}, {0.5f, 0.0018f}, {1, 0.0028f}}); }
     float3 skyColor() const;
 
     // Lightning

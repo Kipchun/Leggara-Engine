@@ -12,6 +12,8 @@
 #include "../sim/Camera.h"
 #include "../sim/TimeOfDay.h"
 #include "../sim/Weather.h"
+#include "../vegetation/TreeGenerator.h"
+#include "../vegetation/TreeGraph.h"
 #include "Uniforms.h"
 
 namespace leggara {
@@ -29,18 +31,20 @@ constexpr float adaptationRate = 1.5f;
 
 namespace VegetationConfig {
 constexpr int maxBlades = 150'000;   // per layer
-constexpr int maxTrees = 40'000;
-/// Grass layers: (cell size, inner radius, outer radius) in meters. Fine near, sparser further out.
-struct GrassLayer { float cell, inner, outer; };
-constexpr std::array<GrassLayer, 2> grassLayers{{{0.18f, 0, 35}, {0.45f, 35, 90}}};
+/// Tree and bush instances over all types (each type gets an equal share of the slots).
+constexpr int maxTrees = 64'000;
+/// Bézier grass layers: one blade candidate per cell (m) between the inner and outer radius (m),
+/// each blade drawn with `segments` curve segments. Dense and finely curved near the camera,
+/// sparser, wider and simpler further out; neighbors cross-fade at their shared radius.
+struct GrassLayer { float cell, inner, outer; int segments; };
+constexpr std::array<GrassLayer, 3> grassLayers{{{0.11f, 0, 16, 6}, {0.22f, 16, 42, 3}, {0.48f, 42, 90, 2}}};
 inline const float2 windDirection = [] {
     float l = std::sqrt(0.92f * 0.92f + 0.39f * 0.39f);
     return float2(0.92f / l, 0.39f / l);
 }();
-constexpr int bladeVertices = 7;     // triangle strip per blade
 constexpr int treeVertices = 486;    // triangle list per tree (trunk + 5 branch tiers)
-/// Mesh grass (when the clump models are found): one clump candidate per cell (m) out to the
-/// radius (m) around the camera, and slots per clump type.
+/// Flowers, seed heads and reeds from the grass clump models (when found), on top of the blades:
+/// one clump candidate per cell (m) out to the radius (m) around the camera, and slots per type.
 constexpr float grassClumpCell = 1.4f;
 constexpr float grassClumpRadius = 80;
 constexpr int grassClumpCapacity = 8192;
@@ -48,13 +52,13 @@ constexpr int grassClumpCapacity = 8192;
 
 namespace ShadowConfig {
 constexpr uint32_t resolution = 2048;
-/// Far distance (m) of each cascade; trees cast into all, grass only into the first.
+/// Far distance (m) of each cascade; trees cast into all (grass doesn't cast).
 constexpr std::array<float, 3> splits{40, 150, 600};
 /// How far behind the visible area (towards the sun) casters can be and still cast in.
 constexpr float casterReach = 1500;
 /// Redraw cascade i every updateInterval[i] frames. Trees and the sun don't move, so the far
 /// cascades stay valid between updates (they keep the matrix they were drawn with); only the
-/// nearest one, with the swaying grass, needs every frame.
+/// nearest one, which follows the camera most closely, needs every frame.
 constexpr std::array<int, 3> updateInterval{1, 2, 4};
 /// Extra size for cascades that update less often, so they still cover the view in between.
 constexpr std::array<float, 3> margin{1.0f, 1.1f, 1.1f};
@@ -152,6 +156,27 @@ public:
     /// Seconds since the renderer started (the clock the frames run on).
     double now() const;
 
+    // --- Tree and bush types (vegetation/TreeGraph.h, edited in app/TreeEditor) --------------
+    // The calls below replace GPU buffers the frames use: only call them while no frame is in
+    // flight (the window app waits for the GPU first).
+
+    /// The generated types (empty when the glTF models or the procedural conifer are drawn).
+    const std::vector<TreeGraph>& treeTypes() const { return treeGraphs_; }
+    /// Replaces the types, builds their meshes and places them again. `changed`: the only type
+    /// whose graph changed (the others keep their meshes), or -1 to rebuild them all.
+    void setTreeTypes(std::vector<TreeGraph> types, int changed = -1);
+    /// Hand-planted trees on top of the scattered ones: x, z (m), type, scale.
+    void setSpecimens(std::vector<float4> specimens);
+    const std::vector<float4>& specimens() const { return specimens_; }
+    /// Plants one of each type in a row through the camera's target (previews, snapshot --lineup).
+    void plantLineup();
+    struct TreeTypeStats {
+        size_t triangles[treeLodLevels];   // per level of detail
+        uint32_t placed;       // instances in the world
+        float height;          // m, before scaling
+    };
+    std::vector<TreeTypeStats> treeTypeStats() const;
+
 private:
     void updateLights();
     void updateExposure(float dt);
@@ -160,6 +185,7 @@ private:
     Grading currentGrading(int bloomLevels) const;
     void encodeBloom(gpu::CommandBuffer& commandBuffer, gpu::Texture& source);
     void drawTrees(gpu::RenderEncoder& encoder, int view);
+    void drawGrassBlades(gpu::RenderEncoder& encoder, size_t layers);
     void drawGrassClumps(gpu::RenderEncoder& encoder, uint32_t textureSlot);
     gpu::Texture& ensureTarget(std::unique_ptr<gpu::Texture>& texture, uint32_t width, uint32_t height,
                                gpu::PixelFormat format);
@@ -171,7 +197,9 @@ private:
     std::unique_ptr<gpu::Texture> generateTerrainLighting(float3 light);
     void generateTransmittanceLUT(gpu::ComputePipeline& pipeline);
     void generateMaterials(gpu::ComputePipeline& pipeline);
-    void placeTrees(gpu::ComputePipeline& pipeline, int types);
+    void placeTrees();
+    void rebuildTrees();
+    bool usesTreeMeshes() const { return treeMeshes_ || gltfTrees_; }
     void makeTerrainIndices();
 
     gpu::Device& device_;
@@ -218,24 +246,40 @@ private:
     std::unique_ptr<gpu::Texture> sceneColorTarget_;
 
     // Vegetation
-    std::unique_ptr<gpu::ComputePipeline> grassGeneratePipeline_;
-    std::unique_ptr<gpu::RenderPipeline> grassPipeline_, treePipeline_;
-    /// One blade list per grass layer (near, far), each with its own indirect draw arguments
-    /// (the GPU writes the instance count). Separate so shadows can use just the near layer.
+    std::unique_ptr<gpu::ComputePipeline> grassGeneratePipeline_, clumpGeneratePipeline_;
+    std::unique_ptr<gpu::RenderPipeline> grassPipeline_, clumpPipeline_, treeMeshPipeline_, coniferPipeline_;
+    /// One Bézier blade list per grass layer, each with its own indirect draw arguments (the GPU
+    /// writes the instance count). Separate so shadows can use just the near layers.
     std::vector<std::unique_ptr<gpu::Buffer>> grassBlades_, grassArgs_;
-    /// Grass clump models (none: procedural blades). With them, grassBlades/grassArgs hold a single
-    /// list: one block of `grassClumpCapacity` slots and one indexed draw per clump type.
+    /// Flower and reed clump models (none: blades only). `clumps` holds one block of
+    /// `grassClumpCapacity` slots per clump type, `clumpArgs` one indexed draw per type.
     std::optional<MeshSet> grassMeshes_;
+    std::unique_ptr<gpu::Buffer> clumps_, clumpArgs_;
     std::unique_ptr<gpu::Buffer> trees_;
-    /// Indirect draw arguments, 5 words (20 bytes) per tree type; the GPU writes the instance counts.
+    /// Placement counts, 5 words (20 bytes) per tree type (the layout of an indexed draw; the
+    /// second word, the instance count, is what trees_generate counts up).
     std::unique_ptr<gpu::Buffer> treeArgs_;
-    /// Tree models from resources/mesh (none: the procedural conifer is drawn instead).
-    std::optional<MeshSet> treeMeshes_;
+    /// The generated tree types (TreeGraph → TreeGenerator): one mesh part per type and level of
+    /// detail (type-major), all textured from `treeAtlas`. Without generated types, the glTF
+    /// models from resources/mesh (`gltfTrees`), and without those the procedural conifer.
+    std::optional<MeshSet> treeMeshes_, gltfTrees_;
+    std::vector<TreeGraph> treeGraphs_;
+    std::vector<std::array<TreeMeshData, treeLodLevels>> treeMeshCache_;
+    std::unique_ptr<gpu::Texture> treeAtlas_;
+    const gpu::Texture* treeTexture_ = nullptr;
+    /// Per type: TreeTypeInfo (bounds, colors, habitat...), read by placement, culling and drawing.
+    std::vector<TreeTypeInfo> treeInfos_;
+    std::unique_ptr<gpu::Buffer> treeTypeBuffer_;
+    std::unique_ptr<gpu::ComputePipeline> treeGeneratePipeline_, treePlantPipeline_;
+    std::vector<float4> specimens_;
+    std::vector<uint32_t> treePlaced_;
     /// Slots per tree type in `trees`: type k's instances start at k * treeCapacity.
     int treeCapacity_ = 0;
     int treeTypes_ = 1;
+    /// Mesh parts per type (treeLodLevels for the generated types; 1 for the glTF and procedural trees).
+    int treeLods_ = 1;
     /// Per frame, the trees inside each view (0: camera, 1-3: shadow cascades), so no pass draws
-    /// trees it can't see. Same layout per view as `trees`, and draw arguments as in `treeArgs`;
+    /// trees it can't see. Per view one block of `treeCapacity` slots per mesh part, and its draw arguments;
     /// `treeArgsZero` resets them (instance counts zero) before the cull pass counts them up.
     std::unique_ptr<gpu::ComputePipeline> treeCullPipeline_;
     std::unique_ptr<gpu::Buffer> culledTrees_, culledTreeArgs_, treeArgsZero_;
@@ -243,7 +287,7 @@ private:
 
     // Object shadows (cascaded shadow map, sun's point of view)
     std::unique_ptr<gpu::Texture> shadowMap_;
-    std::unique_ptr<gpu::RenderPipeline> treeShadowPipeline_, grassShadowPipeline_;
+    std::unique_ptr<gpu::RenderPipeline> treeMeshShadowPipeline_, coniferShadowPipeline_;
     std::optional<std::array<float4x4, 3>> cascadeMatrices_;   // the matrix each cascade was last drawn with
     std::array<float, 3> cascadeTexels_{0, 0, 0};
 

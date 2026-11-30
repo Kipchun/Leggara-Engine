@@ -88,16 +88,21 @@ offscreen snapshots (`build\Release\LeggaraEngine.exe` on Windows):
 ```bash
 build/LeggaraEngine --snapshot out.png [WIDTHxHEIGHT] [--weather 0.5] [--time 18.5] [--moon 0.25]
     [--camera yaw,pitch,distance,targetY[,targetX,targetZ]] [--animate] [--no-post] [--vulkan]
+    [--lineup] [--editor]
 ```
 
 - Renders 16 frames, saves the last, prints the **median GPU frame time** and exposure.
+- `--lineup` plants one of each tree and bush type in a row through the camera target (a good
+  close-up: `--weather 0.15 --time 11 --camera 2.2,0.04,34,31,-231,324 --lineup`); `--editor` draws
+  the tree editor window over the image, to check its layout (the window app can't be captured).
 - Camera: yaw/pitch in radians (negative pitch looks up), distance and target in meters. With
   negative pitch the camera is *below* the target: keep targetY high enough or it ends up underground.
 - Env vars: `LEGGARA_SUN=x,y,z` pins the light, `LEGGARA_EXPOSURE=1` fixes exposure,
   `LEGGARA_SNAPSHOT_SPIN=0.01` turns the camera between frames (TAA ghosting check),
   `LEGGARA_FIXED_CLOCK=1` runs the frames on a fixed clock, so identical runs give (nearly) identical
   images: use it to compare before/after renders pixel by pixel. Lightning (storm) and the procedural
-  grass/tree fallback stay random.
+  tree fallback stay random. `LEGGARA_TREES=gltf` (or `procedural`) draws the older trees instead of
+  the generated types; `LEGGARA_TREE_ATLAS=atlas.png` saves the generated leaf and bark atlas.
 - `build/imgdiff a.png b.png [x0,y0,x1,y1] [diff.png]` compares two renders (mean, median, 99th
   percentile and largest difference in 0–255 steps, color shift, share of pixels off by more than 2).
   Two identical runs differ by under 0.01 on average; Metal and Vulkan by under 1.
@@ -117,22 +122,24 @@ skipping passes rather than guessing. In the app, dynamic resolution (60–85%) 
 ## Architecture
 
 ```
-cpp/app/        SDL3 window, ImGui panel, camera input, snapshot mode, audio (stub)
+cpp/app/        SDL3 window, ImGui panel, tree editor, camera input, snapshot mode, audio (stub)
 cpp/sim/        camera, time of day, weather and lightning, atmosphere, Math.h
-cpp/assets/     terrain textures (stb_image), glTF trees and grass (cgltf)
+cpp/assets/     terrain textures (stb_image), glTF trees and grass (cgltf), JSON
+cpp/vegetation/ tree and bush types: node graphs (JSON) → meshes, leaf and bark atlas
 cpp/renderer/   Renderer (the pass list), Uniforms.h (structs shared with the shaders)
 cpp/gpu/        Gpu.h: the thin GPU layer (buffers, textures, pipelines, encoders, surfaces)
 cpp/gpu/metal   metal-cpp backend      cpp/gpu/vulkan   Vulkan backend
 cpp/tools/      imgdiff
 Shaders/        Slang sources          Scripts/         build_shaders.py
-resources/      terrain textures and glTF models
+resources/      terrain textures, glTF models, tree types (resources/trees/*.json)
 legacy/         the original Swift app (reference only)
 ```
 
 `Renderer::encodeFrame` (`cpp/renderer/Renderer.cpp`) is the per-frame pass list:
 
 1. Compute: sky view table, cloud shadow map, grass placement, sliced mountain-shadow re-bake
-2. Tree culling; object shadow cascades (trees + near grass) from the light's view
+2. Tree culling (per view, type and level of detail); object shadow cascades (trees and bushes;
+   grass shades itself, see `grassSelfShadow`) from the light's view
 3. Scene (HDR, internal resolution): sky → terrain → trees → grass → lightning
 4. Water (full-screen; refraction, reflections, underwater)
 5. Clouds + rain shafts + light shafts (half internal resolution) → composite
@@ -146,12 +153,16 @@ legacy/         the original Swift app (reference only)
 | `Water.slang` | shore distance field, waves, water shading, underwater |
 | `Clouds.slang` | cloud noise bake, ray marching, cloud shadow map, rain/light shafts |
 | `Sky.slang` | atmosphere LUTs, sun, moon phases, stars, Milky Way |
-| `Vegetation.slang` | grass and tree placement and culling, geometry and shading |
+| `Vegetation.slang` | Bézier grass blades (Voronoi clumps, 3 detail layers, root color from the terrain's `meadowShade`), flower/reed clumps, tree and bush placement (canopy and understory layers, habitat weights per type, hand-planted specimens), culling with levels of detail, shading |
 | `Weather.slang` | rain streaks, lightning bolts |
 | `Post.slang` | TAA, auto-exposure, bloom, color grading, tone mapping |
 | `sim/Weather.*` / `sim/TimeOfDay.*` | weather curves, lightning sim / sun, moon, clock |
 | `assets/TerrainTextures.*` | the photographed terrain textures from `resources/textures/landscape` (procedural fallback) |
-| `assets/MeshAssets.*` | the glTF tree models (`resources/mesh/trees/tree`) and grass clumps (`resources/mesh/grass`); procedural trees/blades are the fallback |
+| `assets/MeshAssets.*` | the flower, seed-head and reed clumps (`resources/mesh/grass`), the glTF tree models (`resources/mesh/trees/tree`, used when there are no tree types; a procedural conifer if those are missing too), and building mesh sets from generated meshes |
+| `vegetation/TreeGraph.*` | tree and bush types as node graphs (Trunk/Stems → Branches → Leaves, Noise/Twist modifiers; placement settings), their parameters, JSON load/save of `resources/trees/*.json` |
+| `vegetation/TreeGenerator.*` | graph → mesh in `MeshVertex` layout (curved cylinders, leaf cards, 3 levels of detail) and the procedural leaf/bark atlas (leaves at u < 0.65, as the shaders expect) |
+| `app/TreeEditor.*` | the ImGui tree editor (node graph view, sliders, live rebuild, save, planting specimens) |
+| `assets/Json.*` | small JSON reader/writer for the engine's own data files |
 
 **The GPU layer** follows Metal's binding model: resources are bound by slot per stage on
 encoders (`setTexture(stage, slot, …)`, `setBytes` for small uniforms), and hazards are handled
@@ -169,7 +180,16 @@ Each frame's GPU work runs inside a `gpu::FrameScope` (an autorelease pool on Ap
   with Slang they could move into a shared include, not done yet):
   `sampleSky`, `srgbToLinear`, `objectShadow`, `terrainSunVisibility`, and **`forestDensity`**
   (Vegetation.slang places trees, Terrain.slang darkens the floor — keep them identical).
+- The meadow color is shared through `_Common.slang` (`MEADOW_ALBEDO`, `meadowShade`): the terrain's
+  grass and every grass blade's root use it. `MEADOW_ALBEDO` must equal the grass layer's
+  `colorTarget` in `cpp/assets/TerrainTextures.cpp`.
 - Lighting is linear HDR; artist colors are written in sRGB and converted with `srgbToLinear`.
+- **Tree types** are data: each `resources/trees/*.json` is one type (sorted by file name = type
+  index), made by `TreeGenerator` into 3 meshes (levels of detail). They share one atlas and get
+  their colors from the type (`TreeTypeInfo` in `Uniforms.h`, `TreeType` in Vegetation.slang),
+  so a new type needs no code. Far meshes keep few, large leaf cards: thousands of distant trees
+  of small cards were the most expensive thing in the frame. Changing types replaces GPU
+  buffers, so the window app waits for the GPU first (`TreeEditor::apply`).
 - Tunables live in the `*Config` namespaces at the top of `cpp/renderer/Renderer.h` and in the
   `sim/Weather.h` curves.
 - Comments explain *why* in plain language; keep that style.

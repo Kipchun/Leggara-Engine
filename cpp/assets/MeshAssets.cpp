@@ -24,6 +24,45 @@ std::vector<uint32_t> MeshSet::drawArguments() const {
 
 namespace MeshAssets {
 
+std::unique_ptr<gpu::Texture> uploadTexture(gpu::Device& device, const uint8_t* rgba, uint32_t w, uint32_t h,
+                                            const char* label) {
+    uint32_t mips = gpu::fullMipCount(std::max(w, h));
+    auto texture = device.texture({w, h, gpu::PixelFormat::RGBA8Unorm, gpu::Sampled, gpu::Memory::Private, label,
+                                   gpu::TextureType::Tex2D, 1, mips});
+    auto staging = device.buffer(size_t(w) * h * 4, gpu::Memory::Shared, rgba);
+    gpu::FrameScope scope;
+    auto cmd = device.commandBuffer();
+    {
+        auto blit = cmd->copyEncoder();
+        blit->copy(*staging, 0, size_t(w) * 4, *texture, 0, 0);
+        blit->generateMipmaps(*texture);
+        blit->end();
+    }
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    return texture;
+}
+
+MeshSet makeMeshSet(gpu::Device& device, const std::vector<const std::vector<float>*>& vertexLists,
+                    const std::vector<const std::vector<uint32_t>*>& indexLists) {
+    MeshSet set;
+    std::vector<float> vertices;
+    std::vector<uint32_t> indices;
+    for (size_t m = 0; m < vertexLists.size(); m++) {
+        // Base vertex 0 with indices into the merged buffer, as in `load` below.
+        uint32_t baseVertex = uint32_t(vertices.size() / 8);
+        set.parts.push_back({uint32_t(indexLists[m]->size()), uint32_t(indices.size()), 0, 0});
+        vertices.insert(vertices.end(), vertexLists[m]->begin(), vertexLists[m]->end());
+        for (uint32_t index : *indexLists[m]) indices.push_back(index + baseVertex);
+    }
+    // Empty parts (a type with every node switched off) still need valid buffers.
+    if (vertices.empty()) vertices.assign(8, 0.0f);
+    if (indices.empty()) indices.push_back(0);
+    set.vertices = device.buffer(vertices.size() * 4, gpu::Memory::Shared, vertices.data());
+    set.indices = device.buffer(indices.size() * 4, gpu::Memory::Shared, indices.data());
+    return set;
+}
+
 namespace {
 
 struct Mesh {
@@ -174,21 +213,7 @@ std::unique_ptr<gpu::Texture> loadTexture(gpu::Device& device, const std::string
         }
     }
 
-    uint32_t mips = gpu::fullMipCount(uint32_t(std::max(w, h)));
-    auto texture = device.texture({uint32_t(w), uint32_t(h), gpu::PixelFormat::RGBA8Unorm, gpu::Sampled,
-                                   gpu::Memory::Private, "mesh texture", gpu::TextureType::Tex2D, 1, mips});
-    auto staging = device.buffer(px.size(), gpu::Memory::Shared, px.data());
-    gpu::FrameScope scope;
-    auto cmd = device.commandBuffer();
-    {
-        auto blit = cmd->copyEncoder();
-        blit->copy(*staging, 0, size_t(w) * 4, *texture, 0, 0);
-        blit->generateMipmaps(*texture);
-        blit->end();
-    }
-    cmd->commit();
-    cmd->waitUntilCompleted();
-    return texture;
+    return uploadTexture(device, px.data(), uint32_t(w), uint32_t(h), "mesh texture");
 }
 
 std::optional<MeshSet> load(gpu::Device& device, const std::string& folder, const std::vector<std::string>& files,

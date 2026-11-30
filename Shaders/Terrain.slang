@@ -11,14 +11,14 @@ float3 sampleSky(float3 dir, float3 sunDir, Texture2D<float4> skyView) {
 // Colors are picked as they look on screen (sRGB); lighting needs them in linear light.
 float3 srgbToLinear(float3 c) { return pow(c, 2.2f); }
 
-// --- Object shadows (trees and grass) from the cascaded shadow map -------------
+// --- Object shadows (trees) from the cascaded shadow map ----------------------
 struct ShadowUniforms {
     float4x4 cascades[3];   // world -> sun clip space, nearest cascade first
     float4 splits;          // xyz: far distance of each cascade (m)
     float4 texel;           // xyz: world size of one shadow texel in each cascade (m)
 };
 
-// 1 = lit, 0 = in a tree's or grass blade's shadow. `dist` is the distance from the camera.
+// 1 = lit, 0 = in a tree's shadow. `dist` is the distance from the camera.
 float objectShadow(float3 p, float3 n, float dist, ShadowUniforms s, Texture2DArray<float> map) {
     uint c = dist < s.splits.x ? 0u : (dist < s.splits.y ? 1u : 2u);
     if (dist > s.splits.z) return 1.0f;
@@ -283,7 +283,8 @@ Material readMaterial(Texture2DArray<float4> albedoTex, Texture2DArray<float4> s
     Material m;
     // Alpha holds the texture's ambient occlusion (1 for procedural layers). Only partly applied:
     // the terrain already gets large-scale occlusion, and full AO would also darken direct sun.
-    m.albedo = srgbToLinear(a.rgb) * lerp(1.0f, a.a, 0.7f);
+    // (Less on grass, whose AO map has deep pits that showed as black specks between the clumps.)
+    m.albedo = srgbToLinear(a.rgb) * lerp(1.0f, a.a, layer == 0 ? 0.35f : 0.7f);
     m.bump = s.xy * 2.0f - 1.0f;
     m.roughness = lerp(s.z, 1.0f, roughnessBias[layer]);
     m.height = s.w;
@@ -461,16 +462,12 @@ float4 terrain_fragment(TerrainOut i) : SV_Target {
         if (i == 1) bump3 += rockBump * w; else bump += mats[i].bump * w;
     }
 
-    // Grass darkens to forest higher up, and dries out to yellow-brown in irregular patches.
+    // The meadow's large-scale color (shared with the grass blades, see meadowShade); other
+    // materials only get its gentle brightness variation.
     float grassShare = blendW[0] / max(total, 1e-4f);
-    albedo *= lerp(float3(1.0f), float3(0.62f, 0.70f, 0.66f), smoothstep(45.0f, 110.0f, h) * grassShare);
-    float dry = smoothstep(0.62f, 0.9f, macro2 * 0.6f + macro * 0.5f);
-    albedo = lerp(albedo, albedo * float3(1.45f, 1.15f, 0.8f), dry * 0.6f * grassShare);
-    // Macro noise adds subtle color variation everywhere.
-    albedo *= 0.85f + 0.3f * macro;
-    // Forest floor: darker, browner ground (needles), shaded by the canopy.
+    albedo *= lerp(float3(0.85f + 0.3f * macro), meadowShade(h, macro, macro2), grassShare);
     float forest = forestDensity(h, slope, water, p.xz, noise);
-    albedo = lerp(albedo, albedo * float3(0.55f, 0.48f, 0.40f), forest * 0.8f);
+    albedo *= forestFloor(forest);
     // Lake bed is darker; sand just above the waterline stays wet from the waves.
     albedo *= lerp(0.55f, 1.0f, smoothstep(water - 5.0f, water - 0.5f, h));
     float shoreWet = 1.0f - smoothstep(water + 0.1f, water + 0.7f, h);
@@ -493,8 +490,15 @@ float4 terrain_fragment(TerrainOut i) : SV_Target {
     float ao = terrainLighting.SampleLevel(linearClamp,
                    ((p.xz + halfSize) / u.params.y + 0.5f) / float(textureSize(terrainLighting).x), 0.0f).b;
     sunlight *= terrainSunVisibility(p, halfSize, u.params.y, terrainLighting) * u.weather.y;
-    sunlight *= objectShadow(p, n, dist, shadows, shadowMap);   // trees and grass
+    sunlight *= objectShadow(p, n, dist, shadows, shadowMap);   // trees
     ao *= 1.0f - 0.5f * forest;   // the canopy also hides part of the sky
+    // The soil between grass blades lies at the bottom of the grass, in its shade (the same
+    // approximation as grassSelfShadow, at the roots). Only where blades are drawn: they shrink
+    // into the ground 60-90 m from the camera, and beyond that the terrain is the meadow seen from afar.
+    float underGrass = grassShare * (1.0f - smoothstep(60.0f, 90.0f, length(toCamera.xz)))
+                     * (1.0f - smoothstep(0.16f, 0.30f, slope)) * smoothstep(water + 3.5f, water + 6.0f, h);
+    sunlight *= lerp(1.0f, 0.55f, underGrass);
+    ao *= lerp(1.0f, 0.7f, underGrass);
 
     float NdotL = saturate(dot(shadingNormal, L));
     float3 skyUp = sampleSky(float3(0, 1, 0), L, skyView);
@@ -511,11 +515,15 @@ float4 terrain_fragment(TerrainOut i) : SV_Target {
     float3 envF = F0 + (max(float3(1.0f - roughness), F0) - F0) * pow(1.0f - NdotV, 5.0f);
     float3 skyReflection = sampleSky(normalize(float3(R.x, max(R.y, 0.02f), R.z)), L, skyView)
                          * envF * (1.0f - roughness) * ao;
-    float3 lit = diffuse + specular + skyReflection;
+    // Grass is a tangle of blades, not a smooth surface: it doesn't get the bright Fresnel sheen of
+    // a rough solid at grazing angles. With it, backlit meadows and far hills (seen nearly edge-on)
+    // turned a flat, greyish putty color.
+    float sheen = 1.0f - 0.85f * grassShare * (1.0f - wet);
+    float3 lit = diffuse + (specular + skyReflection) * sheen;
 
     // Aerial perspective: distant ground fades into the color of the sky behind it.
     float3 fogColor = sampleSky(normalize(float3(-V.x, max(-V.y, 0.03f), -V.z)), L, skyView);
-    lit = lerp(lit, fogColor, 1.0f - exp(-dist * u.weather.w));
+    lit = lerp(lit, fogColor, hazeAmount(u.cameraPosition.xyz, p, u.weather.w));
 
     return float4(lit, 1.0f);
 }

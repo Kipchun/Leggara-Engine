@@ -40,6 +40,16 @@ struct ColorMatch {
 };
 const std::map<int, ColorMatch> colorMatch{{5, {2, 0.6f}}};
 
+/// Layers recolored to a chosen average color (linear), so the photographed sets fit the rest of
+/// the scene. The grass photo is a cold, dark green that read as grey putty next to the yellower
+/// grass clumps growing on it (grass_mesh_fragment tints those to this same meadow color), and
+/// the rock photo is dark enough (albedo ~0.075) that sunlit cliffs looked black from a distance;
+/// weathered rock is nearer 0.12.
+const std::map<int, float3> colorTarget{
+    {0, {0.085f, 0.12f, 0.042f}},
+    {1, {0.125f, 0.118f, 0.102f}},
+};
+
 float toLinear(uint8_t v) {
     float c = float(v) / 255;
     return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
@@ -123,6 +133,11 @@ std::vector<Layer> load(int size) {
                 float3 scale{t.x / std::max(mean.x, 1e-4f), t.y / std::max(mean.y, 1e-4f), t.z / std::max(mean.z, 1e-4f)};
                 recolor(*color, texels, scale);
             }
+        }
+        if (auto target = colorTarget.find(set.layer); target != colorTarget.end()) {
+            float3 t = target->second;
+            recolor(*color, texels, {t.x / std::max(mean.x, 1e-4f), t.y / std::max(mean.y, 1e-4f), t.z / std::max(mean.z, 1e-4f)});
+            means[set.layer] = t;
         }
         Layer layer{set.layer, std::vector<uint8_t>(texels * 4, 255), std::vector<uint8_t>(texels * 4, 0)};
         for (size_t i = 0; i < texels; i++) {

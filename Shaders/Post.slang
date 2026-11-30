@@ -33,7 +33,7 @@ void average_luminance(uint tid : SV_GroupIndex, uint3 tpos3 : SV_GroupThreadID)
 }
 
 // ===========================================================================
-// Tone mapping: exposure, ACES filmic curve (Stephen Hill's fit), sRGB encoding, dither.
+// Tone mapping: exposure, AgX filmic curve, sRGB encoding, dither.
 // ===========================================================================
 
 struct FullscreenOut {
@@ -168,20 +168,38 @@ TAAOut taa_fragment(FullscreenOut i) {
     return o;
 }
 
-// Written column by column (as MSL's float3x3 constructor takes them); Slang's constructor takes
-// rows, so they're applied as mul(c, M), which gives the same column-vector product.
-static const float3x3 acesInput = float3x3(float3(0.59719f, 0.07600f, 0.02840f),
-                                       float3(0.35458f, 0.90834f, 0.13383f),
-                                       float3(0.04823f, 0.01566f, 0.83777f));
-static const float3x3 acesOutput = float3x3(float3( 1.60475f, -0.10208f, -0.00327f),
-                                        float3(-0.53108f,  1.10813f, -0.07276f),
-                                        float3(-0.07367f, -0.00605f,  1.07602f));
+// Filmic curve: AgX (Troy Sobotka's, with Benjamin Wrensch's polynomial fit of its contrast
+// curve). It replaced the ACES fit, whose toe crushed everything below about a twentieth of
+// mid-grey to black: shadows under trees came out as black holes, ~18 times darker than the
+// sunlit grass beside them where the scene light differs ~6 times. AgX keeps detail in the
+// shadows, and bright, saturated light (the sun, sunlit clouds) fades towards white the way film
+// does instead of turning into flat, oversaturated patches.
+// The matrices are written column by column (as MSL's constructor takes them); Slang's constructor
+// takes rows, so they're applied as mul(c, M), which gives the same column-vector product.
+static const float3x3 agxInset = float3x3(float3(0.842479062253094f, 0.0423282422610123f, 0.0423756549057051f),
+                                          float3(0.0784335999999992f, 0.878468636469772f, 0.0784336f),
+                                          float3(0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f));
+static const float3x3 agxOutset = float3x3(float3(1.19687900512017f, -0.0528968517574562f, -0.0529716355144438f),
+                                           float3(-0.0980208811401368f, 1.15190312990417f, -0.0980434501171241f),
+                                           float3(-0.0990297440797205f, -0.0989611768448433f, 1.15107367264116f));
 
-float3 acesFitted(float3 c) {
-    c = mul(c, acesInput);
-    float3 a = c * (c + 0.0245786f) - 0.000090537f;
-    float3 b = c * (0.983729f * c + 0.4329510f) + 0.238081f;
-    return saturate(mul(a / b, acesOutput));
+float3 agxContrast(float3 x) {
+    float3 x2 = x * x, x4 = x2 * x2;
+    return 15.5f * x4 * x2 - 40.14f * x4 * x + 31.96f * x4 - 6.868f * x2 * x + 0.4298f * x2 + 0.1191f * x - 0.00232f;
+}
+
+// Scene light in, linear display light out.
+float3 agxFilmic(float3 c) {
+    const float minEv = -12.47393f, maxEv = 4.026069f;
+    c = mul(max(c, 1e-10f), agxInset);
+    c = (clamp(log2(c), minEv, maxEv) - minEv) / (maxEv - minEv);
+    c = agxContrast(c);
+    // A gentle "punchy" look: AgX on its own is deliberately flat.
+    c = pow(max(c, 0.0f), 1.25f);
+    float y = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    c = y + 1.1f * (c - y);   // more pushes greens' blue to zero: neon lime grass
+    c = mul(c, agxOutset);
+    return pow(saturate(c), 2.2f);
 }
 
 float3 linearToSRGB(float3 c) {
@@ -253,7 +271,7 @@ float4 bloom_upsample(FullscreenOut input) : SV_Target {
 }
 
 // ===========================================================================
-// Final image: exposure, bloom, color grading, ACES filmic curve, vignette, sRGB, dither.
+// Final image: exposure, bloom, color grading, AgX filmic curve, vignette, sRGB, dither.
 // ===========================================================================
 
 struct Grading {
@@ -298,7 +316,7 @@ float4 tonemap_fragment(FullscreenOut i) : SV_Target {
     float highlights = smoothstep(0.05f, 1.0f, y);                       // split toning
     c *= lerp(g.shadowTint.rgb, g.highlightTint.rgb, highlights);
 
-    c = acesFitted(c);
+    c = agxFilmic(c);
 
     // Vignette: corners a little darker, like a real lens.
     float2 d = uv - 0.5f;

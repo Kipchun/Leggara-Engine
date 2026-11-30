@@ -5,7 +5,10 @@
 #include <cstdlib>
 #include <sstream>
 
+#include "../gpu/GpuImGui.h"
 #include "../renderer/Renderer.h"
+#include "TreeEditor.h"
+#include "imgui.h"
 #include "stb_image_write.h"
 
 namespace leggara {
@@ -28,6 +31,16 @@ bool parseFloat(const std::string& s, float& out) {
     out = std::strtof(s.c_str(), &end);
     return end != s.c_str() && *end == '\0';
 }
+
+/// Stands in for a window's swap chain so the ImGui backend can be set up without a window
+/// (it only asks for the format and the image count).
+class SnapshotSurface : public gpu::Surface {
+public:
+    uint32_t imageCount() const override { return 2; }
+    void resize(uint32_t, uint32_t) override {}
+    gpu::PixelFormat format() const override { return gpu::PixelFormat::BGRA8Unorm; }
+    std::unique_ptr<gpu::Drawable> nextDrawable() override { return nullptr; }
+};
 
 }  // namespace
 
@@ -60,6 +73,8 @@ void applyViewArguments(Renderer& renderer, const std::vector<std::string>& args
             renderer.camera.target.z = v[5];
         }
     }
+    // --lineup: one of each tree and bush type in a row through the camera's target (previews).
+    if (hasFlag(args, "--lineup")) renderer.plantLineup();
 }
 
 int runSnapshot(gpu::Device& device, const std::vector<std::string>& args) {
@@ -90,17 +105,51 @@ int runSnapshot(gpu::Device& device, const std::vector<std::string>& args) {
     float spin = spinEnv ? std::strtof(spinEnv, nullptr) : 0;
     const char* fixedEnv = std::getenv("LEGGARA_FIXED_CLOCK");
     if (fixedEnv && std::string(fixedEnv) == "1") renderer.startFixedClock();
+
+    // --editor: draws the tree editor window over the image (to check its layout; the window
+    // app can't be screen-captured on the Mac this is developed on). Not timed meaningfully.
+    bool editorOverlay = hasFlag(args, "--editor");
+    SnapshotSurface uiSurface;
+    TreeEditor editor;
+    editor.open = true;
+    if (editorOverlay) {
+        ImGui::CreateContext();
+        ImGui::GetIO().IniFilename = nullptr;
+        ImGui::StyleColorsDark();
+        gpu::imgui::init(device, uiSurface);
+    }
+
     for (int i = 0; i < 16; i++) {
         gpu::FrameScope scope;
         renderer.camera.yaw += spin;
         renderer.advanceFixedClock();
         auto cmd = device.commandBuffer();
         renderer.encodeFrame(*cmd, *color);
+        if (editorOverlay) {
+            gpu::RenderPassDesc uiPass;
+            uiPass.colors[0].texture = color.get();
+            uiPass.colors[0].load = gpu::LoadAction::Load;
+            uiPass.colors[0].store = gpu::StoreAction::Store;
+            gpu::imgui::newFrame(uiPass);
+            ImGuiIO& io = ImGui::GetIO();
+            io.DisplaySize = ImVec2(float(width), float(height));
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            editor.draw(renderer);
+            ImGui::Render();
+            auto enc = cmd->renderEncoder(uiPass);
+            gpu::imgui::render(ImGui::GetDrawData(), *cmd, *enc);
+            enc->end();
+        }
         cmd->commit();
         cmd->waitUntilCompleted();
         times.push_back(cmd->gpuMilliseconds());
     }
     std::vector<double> sorted = times;
+    if (editorOverlay) {
+        gpu::imgui::shutdown();
+        ImGui::DestroyContext();
+    }
     std::sort(sorted.begin(), sorted.end());
     std::printf("GPU frame time: %.2f ms median of %zu (%ux%u)\n", sorted[sorted.size() / 2], sorted.size(), width, height);
     std::printf("Average luminance: %.6f, exposure: %.4f\n", renderer.averageLuminance(), renderer.exposure());

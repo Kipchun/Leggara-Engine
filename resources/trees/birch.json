@@ -1,0 +1,114 @@
+{
+  "name": "Birch",
+  "seed": 5,
+  "leafColor": [0.44, 0.54, 0.2],
+  "barkColor": [0.93, 0.91, 0.87],
+  "placement": {
+    "layer": 0,
+    "forest": 0.15,
+    "edge": 0.12,
+    "meadow": 0,
+    "open": 0.004,
+    "minScale": 0.8,
+    "maxScale": 1.2,
+    "maxDistance": 0,
+    "lodDistance": 60
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "trunk",
+      "name": "Trunk",
+      "parent": 0,
+      "params": {
+        "height": 11,
+        "radius": 0.16,
+        "taper": 0.2,
+        "flare": 0.3,
+        "lean": 6,
+        "gravity": 0,
+        "segments": 9,
+        "sides": 6,
+        "bark": 1
+      }
+    },
+    {
+      "id": 2,
+      "kind": "noise",
+      "name": "Trunk wobble",
+      "parent": 1,
+      "params": {
+        "amplitude": 0.02,
+        "frequency": 1.6
+      }
+    },
+    {
+      "id": 3,
+      "kind": "branches",
+      "name": "Branches",
+      "parent": 1,
+      "params": {
+        "count": 14,
+        "start": 0.35,
+        "end": 1,
+        "whorl": 1,
+        "rotation": 137.5,
+        "angle": 40,
+        "angleVariation": 10,
+        "angleFalloff": -0.3,
+        "length": 0.4,
+        "profile": 4,
+        "radius": 0.45,
+        "taper": 0.15,
+        "gravity": 0.25,
+        "upward": 0.3,
+        "randomness": 0.4,
+        "segments": 5,
+        "sides": 4
+      }
+    },
+    {
+      "id": 4,
+      "kind": "branches",
+      "name": "Hanging twigs",
+      "parent": 3,
+      "params": {
+        "count": 6,
+        "start": 0.3,
+        "end": 1,
+        "whorl": 1,
+        "rotation": 137.5,
+        "angle": 35,
+        "angleVariation": 15,
+        "angleFalloff": 0,
+        "length": 0.6,
+        "profile": 3,
+        "radius": 0.4,
+        "taper": 0.3,
+        "gravity": 1.4,
+        "upward": 0,
+        "randomness": 0.4,
+        "segments": 3,
+        "sides": 3
+      }
+    },
+    {
+      "id": 5,
+      "kind": "leaves",
+      "name": "Leaves",
+      "parent": 4,
+      "params": {
+        "count": 6,
+        "start": 0.2,
+        "end": 1,
+        "size": 0.9,
+        "sizeVariation": 0.3,
+        "style": 2,
+        "angle": 40,
+        "facing": 0.3,
+        "cross": 1,
+        "tipCluster": 0.2
+      }
+    }
+  ]
+}
